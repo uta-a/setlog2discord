@@ -39,6 +39,55 @@ describe("parseFrame", () => {
     expect(JSON.stringify(f)).not.toMatch(/本文|u-friend/);
   });
 
+  it("newReaction と reactionRemoved をフラット形式・入れ子形式の両方で解析する", () => {
+    const flatAdd = parseFrame(
+      JSON.stringify({
+        action: "newReaction",
+        data: { conversationId: "conv-1", messageId: "m-1", text: "😂", userId: "u-friend", id: "r-1" },
+      }),
+    );
+    expect(flatAdd).toEqual({
+      kind: "reaction",
+      reaction: {
+        action: "add",
+        conversationId: "conv-1",
+        messageId: "m-1",
+        emoji: "😂",
+        userId: "u-friend",
+        reactionId: "r-1",
+      },
+    });
+
+    const nestedRemove = parseFrame(
+      JSON.stringify({
+        action: "reactionRemoved",
+        data: {
+          conversationId: "conv-1",
+          messageId: "m-1",
+          reaction: { emoji: "❤️", senderId: "u-me", id: "r-2" },
+        },
+      }),
+    );
+    expect(nestedRemove).toEqual({
+      kind: "reaction",
+      reaction: {
+        action: "remove",
+        conversationId: "conv-1",
+        messageId: "m-1",
+        emoji: "❤️",
+        userId: "u-me",
+        reactionId: "r-2",
+      },
+    });
+
+    const bad = parseFrame(JSON.stringify({ action: "newReaction", data: { foo: "secret-val" } }));
+    expect(bad.kind).toBe("invalid");
+    if (bad.kind === "invalid") {
+      expect(bad.detail).toContain("foo");
+      expect(bad.detail).not.toContain("secret-val");
+    }
+  });
+
   it("JSON でなければ invalid", () => {
     expect(parseFrame("not json").kind).toBe("invalid");
   });

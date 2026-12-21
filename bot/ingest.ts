@@ -8,7 +8,7 @@
  * - ページ境界整合性（beforeTimestamp 超過・同一時刻満杯・無進捗）を検証し、途中ページ失敗（401 含む）でも取得済み新着を保持する（M-02・M-03）
  */
 import { SetlogAuthError } from "../lib/setlog/client";
-import { messageKind, parseFrame, parseMessageHead, type MessageHead } from "../lib/setlog/realtime";
+import { messageKind, parseFrame, parseMessageHead, type MessageHead, type ReactionEvent } from "../lib/setlog/realtime";
 import type { GroupConfig } from "./config";
 import { log, safeErrorSummary } from "./log";
 import type { MessageKind, ProcessResult, StateStore } from "./state";
@@ -26,6 +26,8 @@ export type IngestOptions = {
   ignoredSenderIds?: readonly string[];
   groups: GroupConfig[];
   handler: MessageHandler;
+  /** setlog の newReaction / reactionRemoved を受け取ったときのハンドラ（任意）。 */
+  onReaction?: (r: ReactionEvent) => Promise<void>;
   notify: Notifier;
   fetchMessages: (conversationId: string, opts: { limit: number; beforeTimestamp: number }) => Promise<unknown[]>;
   startedAt: number;
@@ -174,6 +176,26 @@ export function createIngest(opts: IngestOptions): Ingest {
       if (queues.get(conv) === tail) queues.delete(conv);
     });
     return run;
+  }
+
+  function enqueueReaction(reaction: ReactionEvent): void {
+    if (!isActive() || !opts.onReaction) return;
+    if (reaction.conversationId && !byConversation.has(reaction.conversationId)) return;
+    const queueKey = reaction.conversationId ?? "__reaction__";
+    const handler = opts.onReaction;
+    const prev = queues.get(queueKey) ?? Promise.resolve();
+    const tail = prev.then(async () => {
+      if (!isActive()) return;
+      try {
+        await handler(reaction);
+      } catch (e) {
+        log.error(`リアクション処理に失敗（msg=${short(reaction.messageId)}）: ${safeErrorSummary(e)}`);
+      }
+    });
+    queues.set(queueKey, tail);
+    void tail.finally(() => {
+      if (queues.get(queueKey) === tail) queues.delete(queueKey);
+    });
   }
 
   function computeBounds(conv: string): { clipBound: number; textBound: number; targetLowerBound: number } {
@@ -392,6 +414,10 @@ export function createIngest(opts: IngestOptions): Ingest {
       const f = parseFrame(text);
       if (f.kind === "invalid") {
         schemaProblem(`WebSocket ${f.action ?? "(unknown action)"}`, f.detail);
+        return;
+      }
+      if (f.kind === "reaction") {
+        enqueueReaction(f.reaction);
         return;
       }
       if (f.kind === "other") {

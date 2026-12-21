@@ -213,10 +213,32 @@ export type StateStore = {
   getManagedCommands(applicationId: string): Map<string, ManagedCommandRecord>;
   setManagedCommand(applicationId: string, name: string, commandId: string, commandType: number, at?: number): void;
 
+  // --- setlog → Discord リアクション追跡 ---
+  recordIncomingReaction(req: {
+    bindingId: string;
+    messageId: string;
+    emoji: string;
+    reactorKey: string;
+    at?: number;
+  }): number;
+  removeIncomingReaction(req: {
+    bindingId: string;
+    messageId: string;
+    emoji: string;
+    reactorKey?: string;
+  }): number;
+  listIncomingReactions(
+    bindingId: string,
+    messageId: string,
+  ): { emoji: string; reactorKey: string; updatedAt: number }[];
+  getReactionCardMessageId(bindingId: string, messageId: string): string | undefined;
+  setReactionCardMessageId(bindingId: string, messageId: string, discordCardMessageId: string, at?: number): void;
+  deleteReactionCardMessageId(bindingId: string, messageId: string): void;
+
   close(): void;
 };
 
-const CURRENT_SCHEMA_VERSION = 3;
+const CURRENT_SCHEMA_VERSION = 5;
 
 const BASE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS processed_messages (
@@ -308,6 +330,21 @@ CREATE TABLE IF NOT EXISTS managed_commands_v2 (
   command_type   INTEGER NOT NULL,
   updated_at     INTEGER NOT NULL,
   PRIMARY KEY (application_id, name)
+);
+CREATE TABLE IF NOT EXISTS incoming_reactions (
+  binding_id  TEXT NOT NULL,
+  message_id  TEXT NOT NULL,
+  emoji       TEXT NOT NULL,
+  reactor_key TEXT NOT NULL,
+  updated_at  INTEGER NOT NULL,
+  PRIMARY KEY (binding_id, message_id, emoji, reactor_key)
+);
+CREATE TABLE IF NOT EXISTS reaction_cards (
+  binding_id              TEXT NOT NULL,
+  message_id              TEXT NOT NULL,
+  discord_card_message_id TEXT NOT NULL,
+  updated_at              INTEGER NOT NULL,
+  PRIMARY KEY (binding_id, message_id)
 );
 `;
 
@@ -608,6 +645,39 @@ export function openState(path: string): StateStore {
       command_type = excluded.command_type,
       updated_at = excluded.updated_at
   `);
+  const upsertIncomingReaction = db.prepare(`
+    INSERT INTO incoming_reactions (binding_id, message_id, emoji, reactor_key, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT (binding_id, message_id, emoji, reactor_key) DO UPDATE SET
+      updated_at = excluded.updated_at
+  `);
+  const deleteIncomingReactionByKey = db.prepare(
+    "DELETE FROM incoming_reactions WHERE binding_id = ? AND message_id = ? AND emoji = ? AND reactor_key = ?",
+  );
+  const deleteIncomingReactionAll = db.prepare(
+    "DELETE FROM incoming_reactions WHERE binding_id = ? AND message_id = ? AND emoji = ?",
+  );
+  const countIncomingReactions = db.prepare(
+    "SELECT COUNT(*) AS cnt FROM incoming_reactions WHERE binding_id = ? AND message_id = ? AND emoji = ?",
+  );
+  const selectIncomingReactions = db.prepare(
+    `SELECT emoji, reactor_key, updated_at FROM incoming_reactions
+     WHERE binding_id = ? AND message_id = ?
+     ORDER BY updated_at ASC, emoji ASC, reactor_key ASC`,
+  );
+  const selectReactionCard = db.prepare(
+    "SELECT discord_card_message_id FROM reaction_cards WHERE binding_id = ? AND message_id = ?",
+  );
+  const upsertReactionCard = db.prepare(`
+    INSERT INTO reaction_cards (binding_id, message_id, discord_card_message_id, updated_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT (binding_id, message_id) DO UPDATE SET
+      discord_card_message_id = excluded.discord_card_message_id,
+      updated_at = excluded.updated_at
+  `);
+  const deleteReactionCard = db.prepare(
+    "DELETE FROM reaction_cards WHERE binding_id = ? AND message_id = ?",
+  );
 
   function saveBinding(b: DmBinding): DmBinding {
     upsertBinding.run(
@@ -1234,6 +1304,63 @@ export function openState(path: string): StateStore {
 
     setManagedCommand(applicationId, name, commandId, commandType, at = Date.now()) {
       upsertManagedCommand.run(applicationId, name, commandId, commandType, at);
+    },
+
+    recordIncomingReaction(req) {
+      const at = req.at ?? Date.now();
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        upsertIncomingReaction.run(req.bindingId, req.messageId, req.emoji, req.reactorKey, at);
+        const row = countIncomingReactions.get(req.bindingId, req.messageId, req.emoji) as { cnt: number };
+        db.exec("COMMIT");
+        return Number(row.cnt);
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+    },
+
+    removeIncomingReaction(req) {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        if (req.reactorKey !== undefined) {
+          deleteIncomingReactionByKey.run(req.bindingId, req.messageId, req.emoji, req.reactorKey);
+        } else {
+          deleteIncomingReactionAll.run(req.bindingId, req.messageId, req.emoji);
+        }
+        const row = countIncomingReactions.get(req.bindingId, req.messageId, req.emoji) as { cnt: number };
+        db.exec("COMMIT");
+        return Number(row.cnt);
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+    },
+
+    listIncomingReactions(bindingId, messageId) {
+      const rows = selectIncomingReactions.all(bindingId, messageId) as {
+        emoji: string;
+        reactor_key: string;
+        updated_at: number;
+      }[];
+      return rows.map((r) => ({
+        emoji: r.emoji,
+        reactorKey: r.reactor_key,
+        updatedAt: Number(r.updated_at),
+      }));
+    },
+
+    getReactionCardMessageId(bindingId, messageId) {
+      const row = selectReactionCard.get(bindingId, messageId) as { discord_card_message_id: string } | undefined;
+      return row?.discord_card_message_id;
+    },
+
+    setReactionCardMessageId(bindingId, messageId, discordCardMessageId, at = Date.now()) {
+      upsertReactionCard.run(bindingId, messageId, discordCardMessageId, at);
+    },
+
+    deleteReactionCardMessageId(bindingId, messageId) {
+      deleteReactionCard.run(bindingId, messageId);
     },
 
     close: () => db.close(),

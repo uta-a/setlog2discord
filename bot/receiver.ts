@@ -12,7 +12,7 @@ import { createIngest } from "./ingest";
 import { log, safeErrorSummary } from "./log";
 import { createMemberDirectory } from "./members";
 import type { PostEmbed } from "./posting";
-import { createReactionSync, type ReactionSync } from "./reactions";
+import { createIncomingReactionHandler, createReactionSync, type ReactionSync, type UpdateDmReactions } from "./reactions";
 import { createSender, executeSend, type ExecuteSendResult, type OutgoingPart } from "./sender";
 import { startSetlogSocket, type FatalReason, type SetlogSocket } from "./setlog-socket";
 import type { BindingScope, DiscordMessageLookup, StateStore } from "./state";
@@ -46,6 +46,8 @@ export type StartReceiverOptions = {
   startedAt: number;
   keyring: Keyring;
   post: PostEmbed;
+  /** setlog からのリアクションを Discord DM の Components V2 カードへ反映する。 */
+  updateDmReactions?: UpdateDmReactions;
   migrationSince?: number;
   legacyOwnerAccountId?: string;
   retryIntervalMs?: number;
@@ -126,12 +128,31 @@ export function startReceiver(config: BotConfig, notify: Notifier, opts: StartRe
     sendMediaMessage: (p) => setlog.sendMediaMessage(p),
     deferBeforeSendToTransport: true,
   });
+  const incomingReaction = opts.updateDmReactions
+    ? createIncomingReactionHandler({
+        myUserId: config.setlog.userId,
+        conversationIds: [config.group.conversationId, config.group.chatConversationId],
+        lookupDiscordMessage: (id, convId) => store.lookupDiscordMessage(id, { ...binding, conversationId: convId }),
+        recordReaction: (messageId, emoji, reactorKey) =>
+          store.recordIncomingReaction({ bindingId: binding.bindingId, messageId, emoji, reactorKey }),
+        removeReaction: (messageId, emoji, reactorKey) =>
+          store.removeIncomingReaction({ bindingId: binding.bindingId, messageId, emoji, reactorKey }),
+        listReactions: (messageId) => store.listIncomingReactions(binding.bindingId, messageId),
+        profile: (id) => members.profile(id),
+        updateDmReactions: opts.updateDmReactions,
+        isActive: isSessionActive,
+        onDmBlocked: opts.onDmBlocked,
+        onFatalDbError: (e) => handleFatalDb("incomingReaction", e),
+      })
+    : undefined;
+
   const ingest = createIngest({
     store,
     myUserId: config.setlog.userId,
     ignoredSenderIds: config.ignoredSenderIds,
     groups: config.groups,
     handler: (m) => (m.kind === "text" ? textHandler(m) : clipHandler(m)),
+    onReaction: incomingReaction,
     notify,
     fetchMessages: (conv, o) => setlog.getConversationMessages(conv, { ...o, signal: sessionAbort.signal }),
     startedAt: opts.startedAt,

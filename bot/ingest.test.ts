@@ -279,4 +279,33 @@ describe("移行と補完（§5 / R2・H-06〜H-10・M-08〜M-10）", () => {
     });
     await expect(client.getConversationMessages("conv-1")).rejects.toThrow(SetlogSchemaError);
   });
+
+  it("WebSocket の newReaction / reactionRemoved は同じ会話の newMessage の後で順序どおり onReaction へ渡される", async () => {
+    const events: string[] = [];
+    const { ingest } = setup({
+      handler: async (m) => {
+        await new Promise((r) => setTimeout(r, 15));
+        events.push(`msg:${m.message.messageId}`);
+        return { result: "posted", discordMessageId: `d-${m.message.messageId}` };
+      },
+      onReaction: async (r) => {
+        events.push(`react:${r.action}:${r.messageId}:${r.emoji}`);
+      },
+    });
+    ingest.onFrame(frame(msg("m-seq")));
+    ingest.onFrame(
+      JSON.stringify({
+        action: "newReaction",
+        data: { conversationId: "conv-1", messageId: "m-seq", text: "❤️", userId: "u-friend" },
+      }),
+    );
+    ingest.onFrame(
+      JSON.stringify({
+        action: "reactionRemoved",
+        data: { conversationId: "conv-1", messageId: "m-seq", text: "❤️", userId: "u-friend" },
+      }),
+    );
+    await ingest.idle();
+    expect(events).toEqual(["msg:m-seq", "react:add:m-seq:❤️", "react:remove:m-seq:❤️"]);
+  });
 });

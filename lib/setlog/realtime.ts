@@ -2,12 +2,11 @@
  * setlog の WebSocket（リアルタイム受信）のフレーム解析（api.md 4.9）。
  *
  * - 接続先は SETLOG_WS_URL。ヘッダーは jwt-key だけで、購読のフレームは送らない
- * - フレームは {"action": "...", "data": {...}}。newMessage の data はメッセージ本体そのもの
- *   （REST の messages と同じ形。ただし WS には senderName・isDeleted が無い。2026-11-18 実測）
- * - ここではクリップとテキストに共通する項目だけを検証する。本体（media / envelope）は
- *   処理する側（B2・B3）が既存のスキーマで検証する
+ * - フレームは {"action": "...", "data": {...}}。
+ *   - newMessage：メッセージ本体（REST の messages と同じ形）
+ *   - newReaction / reactionRemoved：リアクションの追加・解除（フラット形式および reaction 入れ子形式の両方に対応）
  *
- * 失敗の詳細にはキー名だけを入れ、値（本文・ID）は入れない。
+ * 失敗の詳細にはキー名だけを入れ、値（本文・ID・絵文字）は入れない。
  */
 import { z } from "zod";
 
@@ -29,15 +28,101 @@ export const MessageHeadSchema = z
   .loose();
 export type MessageHead = z.infer<typeof MessageHeadSchema>;
 
+export type ReactionEvent = {
+  action: "add" | "remove";
+  messageId: string;
+  conversationId?: string;
+  emoji: string;
+  userId?: string;
+  userName?: string;
+  reactionId?: string;
+};
+
 const FrameSchema = z.object({ action: z.string().min(1), data: z.unknown() });
 
 export type Frame =
   | { kind: "message"; message: MessageHead }
+  | { kind: "reaction"; reaction: ReactionEvent }
   | { kind: "other"; action: string }
   | { kind: "invalid"; action?: string; detail: string };
 
 function issueKeys(error: z.ZodError): string {
   return error.issues.map((i) => i.path.join(".") || "(root)").join(", ");
+}
+
+function asNonEmptyString(v: unknown): string | undefined {
+  if (typeof v !== "string") return undefined;
+  const trimmed = v.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function firstString(sources: readonly Record<string, unknown>[], keys: readonly string[]): string | undefined {
+  for (const src of sources) {
+    for (const k of keys) {
+      const val = asNonEmptyString(src[k]);
+      if (val !== undefined) return val;
+    }
+  }
+  return undefined;
+}
+
+function summarizeObjectKeys(raw: unknown): string {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return typeof raw;
+  const obj = raw as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const nested = obj.reaction;
+  if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+    const nestedKeys = Object.keys(nested as Record<string, unknown>)
+      .sort()
+      .map((k) => `reaction.${k}`);
+    return [...keys, ...nestedKeys].join(", ");
+  }
+  return keys.join(", ") || "(empty)";
+}
+
+/**
+ * newReaction / reactionRemoved の data を解析する。
+ * フラット形式（{ messageId, conversationId?, text|emoji, userId|senderId?, id? }）と
+ * reaction 入れ子形式（{ messageId?, conversationId?, reaction: { ... } }）の両方を受け付ける。
+ */
+export function parseReactionEvent(
+  action: "newReaction" | "reactionRemoved",
+  data: unknown,
+): { ok: true; reaction: ReactionEvent } | { ok: false; detail: string } {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return { ok: false, detail: `unexpected reaction payload type: ${typeof data}` };
+  }
+  const root = data as Record<string, unknown>;
+  const nested =
+    root.reaction && typeof root.reaction === "object" && !Array.isArray(root.reaction)
+      ? (root.reaction as Record<string, unknown>)
+      : null;
+  const sources = nested ? [root, nested] : [root];
+
+  const messageId = firstString(sources, ["messageId", "msgId"]);
+  const emoji = firstString(sources, ["text", "emoji", "reactionText"]);
+  if (!messageId || !emoji) {
+    const missing = [!messageId ? "messageId" : null, !emoji ? "text/emoji" : null].filter(Boolean).join(", ");
+    return { ok: false, detail: `missing ${missing} (keys: ${summarizeObjectKeys(data)})` };
+  }
+
+  const conversationId = firstString(sources, ["conversationId", "collectionId", "convId"]);
+  const userId = firstString(sources, ["userId", "senderId", "authorId", "reactorId"]);
+  const userName = firstString(sources, ["userName", "senderName", "authorName", "name"]);
+  const reactionId = firstString(nested ? [nested, root] : [root], ["reactionId", "id"]);
+
+  return {
+    ok: true,
+    reaction: {
+      action: action === "newReaction" ? "add" : "remove",
+      messageId,
+      ...(conversationId ? { conversationId } : {}),
+      emoji,
+      ...(userId ? { userId } : {}),
+      ...(userName ? { userName } : {}),
+      ...(reactionId ? { reactionId } : {}),
+    },
+  };
 }
 
 export function parseMessageHead(raw: unknown): z.ZodSafeParseResult<MessageHead> {
@@ -55,6 +140,11 @@ export function parseFrame(text: string): Frame {
   if (!frame.success) return { kind: "invalid", detail: `unexpected frame shape: ${issueKeys(frame.error)}` };
 
   const { action, data } = frame.data;
+  if (action === "newReaction" || action === "reactionRemoved") {
+    const parsed = parseReactionEvent(action, data);
+    if (!parsed.ok) return { kind: "invalid", action, detail: parsed.detail };
+    return { kind: "reaction", reaction: parsed.reaction };
+  }
   if (action !== "newMessage") return { kind: "other", action };
 
   const msg = parseMessageHead(data);

@@ -10,15 +10,13 @@ import { readFileSync } from "node:fs";
 import {
   ChannelType,
   Client,
-  ContainerBuilder,
+  ComponentType,
   DiscordAPIError,
-  EmbedBuilder,
   Events,
   GatewayIntentBits,
   MessageFlags,
   Partials,
-  escapeMarkdown,
-  type MessageCreateOptions,
+  type APIContainerComponent,
   type MessageReaction,
   type PartialMessageReaction,
   type PartialUser,
@@ -27,6 +25,12 @@ import {
 import { SetlogAuthError, SetlogClient } from "../lib/setlog/client";
 import { downloadAttachment } from "./attachments";
 import { RECONNECT_COMMAND, START_COMMAND } from "./commands";
+import {
+  applyReactionsToContainer,
+  applyReactionsToLegacyEmbed,
+  buildPostContainer,
+  buildStandaloneReactionContainer,
+} from "./components";
 import { ConfigError, loadConfig, type BotConfig } from "./config";
 import {
   createDmController,
@@ -39,14 +43,12 @@ import { loadKeyring } from "./keys";
 import { acquireProcessLock, type ProcessLock } from "./lock";
 import { log, safeErrorSummary } from "./log";
 import { AttachmentTooLargeError, DmBlockedError, DmSendAbortedError, type PostEmbed } from "./posting";
-import type { ReactionAction } from "./reactions";
+import type { ReactionAction, UpdateDmReactions } from "./reactions";
 import { startReceiver } from "./receiver";
 import { MAX_MEDIA_BYTES, type OutgoingPart } from "./sender";
 import { openState, type StateStore } from "./state";
 import { createDmNotifier } from "./status";
-import { LEGACY_REPLY_HEADER } from "./texts";
 
-const DEFAULT_COLOR = 0x8a8f98;
 const SHUTDOWN_DRAIN_TIMEOUT_MS = 10_000;
 
 function readConfig(): BotConfig {
@@ -142,7 +144,7 @@ async function verifySetlogAccount(config: BotConfig): Promise<VerifySetlogAccou
   }
 }
 
-/** 本人 DM へ Bot 名義でクリップ（Components V2）とテキスト（Embed）を投稿する。channels.fetch 後にもセッション＋receiver 内部の有効性を再検査する（M-01 / High-01）。 */
+/** 本人 DM へ Bot 名義でテキスト・クリップ・写真・音声をすべて Components V2 カードとして投稿する。 */
 function embedPoster(client: Client, dmChannelId: string, isActive: () => boolean): PostEmbed {
   return async (post, nonce, callOpts) => {
     const stillActive = () => isActive() && (callOpts?.isActive ? callOpts.isActive() : true);
@@ -152,62 +154,130 @@ function embedPoster(client: Client, dmChannelId: string, isActive: () => boolea
     if (!ch || ch.type !== ChannelType.DM || !ch.isSendable()) {
       throw new Error("投稿先の DM チャンネルに送信できない");
     }
-    const common = { allowedMentions: { parse: [], repliedUser: false } } as const;
-    let payload: Omit<MessageCreateOptions, "nonce" | "reply" | "stickers" | "forward" | "sharedClientTheme">;
-    let replyTo: string | undefined;
-
-    if (post.layout === "clip") {
-      const esc = (s: string) =>
-        escapeMarkdown(s, { heading: true, maskedLink: true, bulletedList: true, numberedList: true });
-      const card = new ContainerBuilder().setAccentColor(post.color ?? DEFAULT_COLOR);
-      card.addTextDisplayComponents((t) => t.setContent(`**${esc(post.authorName)}** · ${esc(post.groupName)}`));
-      if (post.legacyReply) {
-        card.addTextDisplayComponents((t) => t.setContent(LEGACY_REPLY_HEADER));
-      }
-      if (post.caption) {
-        const title = post.caption
-          .split("\n")
-          .map((line) => `### ${esc(line)}`)
-          .join("\n");
-        card.addTextDisplayComponents((t) => t.setContent(title));
-      }
-      if (post.asFile) {
-        card.addFileComponents((f) => f.setURL(`attachment://${post.video.name}`));
-      } else {
-        card.addMediaGalleryComponents((g) => g.addItems((i) => i.setURL(`attachment://${post.video.name}`)));
-      }
-      payload = {
-        ...common,
-        components: [card],
-        files: [{ attachment: post.video.data, name: post.video.name }],
-        flags: MessageFlags.IsComponentsV2,
-      };
-      replyTo = post.replyTo;
-    } else {
-      const embed = new EmbedBuilder()
-        .setAuthor({ name: post.authorName })
-        .setDescription(post.description)
-        .setColor(post.color ?? DEFAULT_COLOR)
-        .setFooter({ text: post.groupName });
-      if (post.timestamp !== undefined) embed.setTimestamp(post.timestamp);
-      const files = post.video ? [{ attachment: post.video.data, name: post.video.name }] : [];
-      payload = { ...common, embeds: [embed], files };
-      replyTo = post.replyTo;
-    }
+    const card = buildPostContainer(post);
+    const files = post.video ? [{ attachment: post.video.data, name: post.video.name }] : [];
 
     try {
       return (
         await ch.send({
-          ...payload,
+          allowedMentions: { parse: [], repliedUser: false },
+          components: [card],
+          files,
+          flags: MessageFlags.IsComponentsV2,
           nonce,
           enforceNonce: true,
-          reply: replyTo ? { messageReference: replyTo, failIfNotExists: false } : undefined,
+          reply: post.replyTo ? { messageReference: post.replyTo, failIfNotExists: false } : undefined,
         })
       ).id;
     } catch (e) {
       const blocked = dmDeliveryBlockedCode(e);
       if (blocked !== null) throw new DmBlockedError(blocked);
       if (isTooLarge(e)) throw new AttachmentTooLargeError();
+      throw e;
+    }
+  };
+}
+
+/**
+ * setlog のリアクション（誰がどの絵文字を付けたか）を Components V2 でスタイリッシュに反映する。
+ * - Bot 自身の Components V2 投稿：既存メッセージの Container 末尾をインプレース編集
+ * - Bot 自身の旧 Embed 投稿：Embed のリアクション欄をフォールバック編集
+ * - 本人自身の DM 発言（編集不可）：1 件のコンパクトな Components V2 カードを返信し、以降は同じカードを編集（全解除時は削除）
+ */
+function dmReactionUpdater(
+  client: Client,
+  store: StateStore,
+  bindingId: string,
+  dmChannelId: string,
+  isActive: () => boolean,
+): UpdateDmReactions {
+  return async ({ discordMessageId, setlogMessageId, reactions, accentColor }, callOpts) => {
+    const stillActive = () => isActive() && (callOpts?.isActive ? callOpts.isActive() : true);
+    if (!stillActive()) throw new DmSendAbortedError();
+    const ch = await client.channels.fetch(dmChannelId);
+    if (!stillActive()) throw new DmSendAbortedError();
+    if (!ch || ch.type !== ChannelType.DM || !ch.isSendable()) {
+      throw new Error("リアクション対象の DM チャンネルにアクセスできない");
+    }
+
+    try {
+      const msg = await ch.messages.fetch({ message: discordMessageId, force: true });
+      if (!stillActive()) throw new DmSendAbortedError();
+
+      const isBotMessage = client.user !== null && msg.author.id === client.user.id;
+      if (isBotMessage) {
+        if (msg.flags.has(MessageFlags.IsComponentsV2)) {
+          const top = msg.components.find((c) => c.type === ComponentType.Container);
+          if (!top) return;
+          const attachments = [...msg.attachments.values()].map((a) => ({ id: a.id, name: a.name, url: a.url }));
+          const updated = applyReactionsToContainer(top.toJSON() as APIContainerComponent, attachments, reactions);
+          // Components V2 では msg.attachments が空になり得るため、attachments: [] を送ると添付が削除される。
+          // 添付があるときだけ明示保持し、空のときは attachments フィールド自体を省略する。
+          await msg.edit({
+            components: [updated],
+            flags: MessageFlags.IsComponentsV2,
+            ...(attachments.length > 0 ? { attachments: attachments.map((a) => ({ id: a.id })) } : {}),
+            allowedMentions: { parse: [], repliedUser: false },
+          });
+          return;
+        }
+        if (msg.embeds.length > 0) {
+          const updatedEmbed = applyReactionsToLegacyEmbed(msg.embeds[0], reactions);
+          await msg.edit({
+            embeds: [updatedEmbed],
+            allowedMentions: { parse: [], repliedUser: false },
+          });
+          return;
+        }
+        return;
+      }
+
+      // 本人自身の DM 発言：Discord 仕様上 Bot は直接編集できないため、専用の Components V2 カードを返信・編集・削除する
+      const existingCardId = store.getReactionCardMessageId(bindingId, setlogMessageId);
+      const card = buildStandaloneReactionContainer(reactions, accentColor);
+      if (!card) {
+        if (existingCardId) {
+          await ch.messages.delete(existingCardId).catch((e) => {
+            if (!(e instanceof DiscordAPIError && e.code === 10008)) throw e;
+          });
+          store.deleteReactionCardMessageId(bindingId, setlogMessageId);
+        }
+        return;
+      }
+
+      if (existingCardId) {
+        try {
+          const cardMsg = await ch.messages.fetch({ message: existingCardId, force: true });
+          if (!stillActive()) throw new DmSendAbortedError();
+          await cardMsg.edit({
+            components: [card],
+            flags: MessageFlags.IsComponentsV2,
+            allowedMentions: { parse: [], repliedUser: false },
+          });
+          return;
+        } catch (e) {
+          if (e instanceof DmSendAbortedError) throw e;
+          if (!(e instanceof DiscordAPIError && e.code === 10008)) throw e;
+          store.deleteReactionCardMessageId(bindingId, setlogMessageId);
+        }
+      }
+
+      if (!stillActive()) throw new DmSendAbortedError();
+      const sentCard = await ch.send({
+        components: [card],
+        flags: MessageFlags.IsComponentsV2,
+        reply: { messageReference: discordMessageId, failIfNotExists: false },
+        allowedMentions: { parse: [], repliedUser: false },
+      });
+      store.setReactionCardMessageId(bindingId, setlogMessageId, sentCard.id);
+    } catch (e) {
+      if (e instanceof DmSendAbortedError) throw e;
+      const blocked = dmDeliveryBlockedCode(e);
+      if (blocked !== null) throw new DmBlockedError(blocked);
+      if (e instanceof DiscordAPIError && e.code === 10008) {
+        log.warn("リアクション対象の Discord メッセージが削除済みのためスキップ");
+        return;
+      }
       throw e;
     }
   };
@@ -474,6 +544,7 @@ async function main(): Promise<void> {
           startedAt,
           keyring,
           post: embedPoster(c, binding.dmChannelId, isActive),
+          updateDmReactions: dmReactionUpdater(c, store, binding.bindingId, binding.dmChannelId, isActive),
           migrationSince,
           legacyOwnerAccountId,
         }),
