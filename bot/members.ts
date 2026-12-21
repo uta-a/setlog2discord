@@ -8,7 +8,7 @@
  * - 取得に失敗しても投げない（名前やアイコンが分からないだけで投稿を落とさない）
  */
 import { parseTintColor } from "../lib/setlog/media";
-import { log } from "./log";
+import { log, safeErrorSummary } from "./log";
 
 export type Participant = { userId: string; name: string; avatarUrl: string | null; tintColor?: string | null };
 
@@ -56,7 +56,7 @@ export function createMemberDirectory(
           });
         }
       } catch (e) {
-        log.warn(`メンバーの取得に失敗: ${e instanceof Error ? e.message : String(e)}`);
+        log.warn(`メンバーの取得に失敗: ${safeErrorSummary(e)}`);
       }
     })().finally(() => {
       inflight = null;
@@ -88,7 +88,7 @@ export function createMemberDirectory(
         else log.warn("アイコンが表示できない形式なので使わない");
       } catch (e) {
         // 一時的な失敗は覚えない（次の投稿でもう一度取りに行く）
-        log.warn(`アイコンの取得に失敗: ${e instanceof Error ? e.message : String(e)}`);
+        log.warn(`アイコンの取得に失敗: ${safeErrorSummary(e)}`);
         return undefined;
       }
       if (avatars.size >= maxAvatars) avatars.delete(avatars.keys().next().value!);

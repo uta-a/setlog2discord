@@ -1,14 +1,13 @@
 import { describe, expect, it } from "vitest";
+import { SetlogClient, SetlogSchemaError } from "../lib/setlog/client";
 import type { GroupConfig } from "./config";
-import { createIngest, type IncomingMessage, type IngestOptions } from "./ingest";
+import { BACKFILL_LIMIT, createIngest, type IncomingMessage, type IngestOptions } from "./ingest";
 import { openState } from "./state";
 
 const group: GroupConfig = {
-  name: "友達",
+  name: "いつものメンバー",
   conversationId: "conv-1",
   chatConversationId: "conv-1",
-  clipsChannelId: "100000000000000004",
-  chatChannelId: "100000000000000005",
 };
 
 const START = 1_000_000_000_000;
@@ -36,9 +35,11 @@ function setup(over: Partial<IngestOptions> = {}) {
     store,
     myUserId: "u-me",
     groups: [group],
+    dmChannelId: "dm-1",
+    bindingId: "bind-1",
     handler: async (m) => {
       seen.push(m);
-      return { result: "posted" };
+      return { result: "posted", discordMessageId: `d-${m.message.messageId}` };
     },
     notify: async (t) => {
       notes.push(t);
@@ -51,253 +52,231 @@ function setup(over: Partial<IngestOptions> = {}) {
   return { store, seen, notes, rest, ingest };
 }
 
-describe("取り込み（WebSocket）", () => {
-  it("友達のテキストとクリップをハンドラに渡し、記録する", async () => {
-    const { ingest, seen, store } = setup();
-    ingest.onFrame(frame(msg("m1")));
-    ingest.onFrame(frame(msg("m2", { contentType: "video/mp4", type: "collection" })));
-    await ingest.idle();
-    expect(seen.map((m) => [m.kind, m.message.messageId, m.group.name])).toEqual([
-      ["text", "m1", "友達"],
-      ["clip", "m2", "友達"],
-    ]);
-    expect(store.isProcessed("m1")).toBe(true);
-  });
-
-  it("設定に無い会話・自分の発言・未対応の種類は捨てる", async () => {
-    const { ingest, seen } = setup();
-    ingest.onFrame(frame(msg("m1", { conversationId: "solo" })));
-    ingest.onFrame(frame(msg("m2", { senderId: "u-me" })));
-    ingest.onFrame(frame(msg("m3", { contentType: "application/pdf" })));
+describe("移行と補完（§5 / R2・H-06〜H-10・M-08〜M-10）", () => {
+  it("未有効時（isActive=false）は処理せずカーソルも監視開始も進めない", async () => {
+    const { ingest, seen, rest, store } = setup({ isActive: () => false });
+    rest.push(msg("m-rest", { timestamp: START + 2000 }));
+    ingest.onFrame(frame(msg("m-ws", { timestamp: START + 1000 })));
+    await ingest.backfill();
     await ingest.idle();
     expect(seen).toEqual([]);
+    expect(store.getCursor("conv-1", "u-me")).toBeNull();
+    expect(store.watchStart("conv-1", "u-me")).toBeNull();
   });
 
-  it("除外する人の投稿は、クリップ・写真・音声・テキストのどれも捨てる（記録もしない）", async () => {
-    const { ingest, seen, store } = setup({ ignoredSenderIds: ["u-ignored"] });
-    ingest.onFrame(frame(msg("i1", { senderId: "u-ignored" })));
-    ingest.onFrame(frame(msg("i2", { senderId: "u-ignored", contentType: "video/mp4", type: "collection" })));
-    ingest.onFrame(frame(msg("i3", { senderId: "u-ignored", contentType: "audio/mp4", type: "snap" })));
-    ingest.onFrame(frame(msg("ok", { contentType: "image/jpeg", type: "snap" })));
-    await ingest.idle();
-    expect(seen.map((m) => m.message.messageId)).toEqual(["ok"]);
-    expect(store.isProcessed("i1")).toBe(false);
-  });
-
-  it("写真は photo としてハンドラに渡し、状態ストアには clip として記録する（表の種類は clip・text だけ）", async () => {
-    const { ingest, seen, store } = setup();
-    ingest.onFrame(frame(msg("p1", { contentType: "image/jpeg", type: "snap" })));
-    await ingest.idle();
-    expect(seen.map((m) => m.kind)).toEqual(["photo"]);
-    expect(store.hasProcessedKind("conv-1", "clip")).toBe(true);
-  });
-
-  it("同じ messageId は 1 回しか処理しない", async () => {
-    const { ingest, seen } = setup();
-    ingest.onFrame(frame(msg("m1")));
-    ingest.onFrame(frame(msg("m1")));
-    await ingest.idle();
-    expect(seen.length).toBe(1);
-  });
-
-  it("同じ会話は直列に処理する", async () => {
-    const order: string[] = [];
-    const { ingest } = setup({
-      handler: async (m) => {
-        order.push(`start ${m.message.messageId}`);
-        await new Promise((r) => setTimeout(r, m.message.messageId === "m1" ? 30 : 0));
-        order.push(`end ${m.message.messageId}`);
-        return { result: "posted" };
-      },
-    });
-    ingest.onFrame(frame(msg("m1")));
-    ingest.onFrame(frame(msg("m2")));
-    await ingest.idle();
-    expect(order).toEqual(["start m1", "end m1", "start m2", "end m2"]);
-  });
-
-  it("ハンドラが undefined を返したら記録しない", async () => {
-    const { ingest, store } = setup({ handler: async () => undefined });
-    ingest.onFrame(frame(msg("m1")));
-    await ingest.idle();
-    expect(store.isProcessed("m1")).toBe(false);
-    expect(store.getCursor("conv-1")).toBeNull();
-  });
-
-  it("ハンドラの例外で止まらず、記録もしない", async () => {
-    let n = 0;
-    const { ingest, store } = setup({
-      handler: async () => {
-        if (++n === 1) throw new Error("boom");
-        return { result: "posted" };
-      },
-    });
-    ingest.onFrame(frame(msg("m1")));
-    ingest.onFrame(frame(msg("m2")));
-    await ingest.idle();
-    expect(store.isProcessed("m1")).toBe(false);
-    expect(store.isProcessed("m2")).toBe(true);
-  });
-
-  it("状態ストアの例外でも後続を処理し、idle は解決する", async () => {
+  it("新規会話では WS 先行後や 2 回目以降の補完でも BOT_MIGRATION_SINCE が遡及適用されない（H-06 / DS-Crit-3）", async () => {
     const store = openState(":memory:");
-    let n = 0;
-    const flaky = {
-      ...store,
-      recordProcessed: (r: Parameters<typeof store.recordProcessed>[0]) => {
-        if (++n === 1) throw new Error("disk full");
-        store.recordProcessed(r);
-      },
-    };
-    const { ingest } = setup({ store: flaky });
-    ingest.onFrame(frame(msg("m1")));
-    ingest.onFrame(frame(msg("m2")));
+    const migrationSince = START - 10 * HOUR;
+    const { ingest, seen, rest } = setup({
+      store,
+      startedAt: START,
+      migrationSince,
+    });
+    // WS が初回 backfill より先に 1 件処理
+    ingest.onFrame(frame(msg("ws-first", { timestamp: START + 500 })));
     await ingest.idle();
-    expect(store.isProcessed("m1")).toBe(false);
-    expect(store.isProcessed("m2")).toBe(true);
-  });
+    expect(store.getBackfillState("conv-1", "u-me")?.migrationStatus).toBe("not_applicable");
 
-  it("形が違うフレームは action ごとに 1 回だけ通知し、値は出さない", async () => {
-    const { ingest, notes, seen } = setup();
-    const bad = frame({ conversationId: "conv-1", senderId: "u-friend", secret: "本文" });
-    ingest.onFrame(bad);
-    ingest.onFrame(bad);
-    ingest.onFrame(JSON.stringify({ action: "typing", data: {} }));
-    await ingest.idle();
-    expect(seen).toEqual([]);
-    expect(notes.length).toBe(1);
-    expect(notes[0]).toMatch(/newMessage/);
-    expect(notes[0]).toMatch(/messageId/);
-    expect(notes[0]).not.toMatch(/本文|u-friend/);
-  });
-});
-
-describe("REST の補完", () => {
-  it("初回（cursor 無し）は起動時刻より前を流さず、古い順に処理する", async () => {
-    const { ingest, seen, rest } = setup();
-    rest.push(msg("new2", { timestamp: START + 2000 }), msg("new1", { timestamp: START + 1000 }), msg("old", { timestamp: START - 1 }));
+    rest.push(msg("ancient-msg", { timestamp: START - 5 * HOUR }), msg("new-msg", { timestamp: START + 1000 }));
     await ingest.backfill();
+    await ingest.backfill(); // 2 回目でも適用されない
     await ingest.idle();
-    expect(seen.map((m) => m.message.messageId)).toEqual(["new1", "new2"]);
+    expect(seen.map((m) => m.message.messageId)).toEqual(["ws-first", "new-msg"]);
   });
 
-  it("cursor があれば 24 時間前までさかのぼり、処理済みは飛ばす", async () => {
-    const { ingest, seen, rest, store } = setup();
-    store.ensureWatchStart("conv-1", START - 48 * HOUR); // ずっと前から見ている会話
-    store.recordProcessed({ messageId: "done", conversationId: "conv-1", kind: "text", timestamp: START, result: "posted" });
-    rest.push(
-      msg("done", { timestamp: START }),
-      msg("late-clip", { timestamp: START - 23 * HOUR, contentType: "video/mp4" }),
-      msg("too-old", { timestamp: START - 25 * HOUR }),
-    );
-    await ingest.backfill();
-    await ingest.idle();
-    expect(seen.map((m) => m.message.messageId)).toEqual(["late-clip"]);
-  });
-
-  it("テキストを 1 件も記録していない会話では、cursor があっても起動時刻より前のテキストを流さない", async () => {
-    const { ingest, seen, rest, store } = setup();
-    store.ensureWatchStart("conv-1", START - 48 * HOUR); // ずっと前から見ている会話
-    store.recordProcessed({ messageId: "clip0", conversationId: "conv-1", kind: "clip", timestamp: START, result: "posted" });
-    rest.push(
-      msg("old-text", { timestamp: START - HOUR }),
-      msg("old-clip", { timestamp: START - HOUR, contentType: "video/mp4" }),
-      msg("new-text", { timestamp: START + 1000 }),
-    );
-    await ingest.backfill();
-    await ingest.idle();
-    expect(seen.map((m) => m.message.messageId)).toEqual(["old-clip", "new-text"]);
-  });
-
-  it("テキストを記録したあとも、初めて記録したテキストより前のテキストは流さない（B3 を始める前の分）", async () => {
-    const { ingest, seen, rest, store } = setup();
-    store.ensureWatchStart("conv-1", START - 48 * HOUR); // ずっと前から見ている会話
-    store.recordProcessed({ messageId: "t0", conversationId: "conv-1", kind: "text", timestamp: START, result: "posted" });
-    store.recordProcessed({ messageId: "t1", conversationId: "conv-1", kind: "text", timestamp: START + 3 * HOUR, result: "posted" });
-    rest.push(
-      msg("before-b3", { timestamp: START - HOUR }),
-      msg("missed", { timestamp: START + HOUR }),
-      msg("old-clip", { timestamp: START - HOUR, contentType: "video/mp4" }),
-    );
-    await ingest.backfill();
-    await ingest.idle();
-    expect(seen.map((m) => m.message.messageId).sort()).toEqual(["missed", "old-clip"]);
-  });
-
-  it("見始める前のものは、cursor の 24 時間前より新しくても流さない（会話を変えた直後の /reconnect）", async () => {
-    // 起動後に WebSocket で 1 件記録して cursor ができ、そのあと補完すると、前日の分まで流れていた（2026-11-19）
-    const { ingest, seen, rest, store } = setup();
-    store.recordProcessed({ messageId: "ws-clip", conversationId: "conv-1", kind: "clip", timestamp: START + 9 * HOUR, result: "posted" });
-    rest.push(
-      msg("yesterday-clip", { timestamp: START - 5 * HOUR, contentType: "video/mp4" }),
-      msg("yesterday-photo", { timestamp: START - 4 * HOUR, contentType: "image/jpeg", type: "snap" }),
-      msg("missed-clip", { timestamp: START + HOUR, contentType: "video/mp4" }),
-    );
-    await ingest.backfill();
-    await ingest.idle();
-    expect(seen.map((m) => m.message.messageId)).toEqual(["missed-clip"]);
-  });
-
-  it("見始めた時刻は再起動しても残り、止まっていた間の分は流す", async () => {
+  it("移行完了後の再補完や再起動で同じ BOT_MIGRATION_SINCE が再適用されない（H-07）", async () => {
     const store = openState(":memory:");
-    const first = setup({ store });
+    const migrationSince = START - 2 * HOUR;
+    store.ensureWatchStart("conv-1", START - 48 * HOUR);
+    store.recordProcessed({
+      messageId: "old-clip",
+      conversationId: "conv-1",
+      kind: "clip",
+      timestamp: START - 3 * HOUR,
+      result: "posted",
+      discordMessageId: "d-old",
+    });
+
+    const first = setup({ store, startedAt: START, migrationSince, legacyOwnerAccountId: "u-me" });
+    first.rest.push(msg("during-mig", { timestamp: migrationSince + 500 }));
     await first.ingest.backfill();
-    expect(store.watchStart("conv-1")).toBe(START);
-    store.recordProcessed({ messageId: "c1", conversationId: "conv-1", kind: "clip", timestamp: START + HOUR, result: "posted" });
-    // 12 時間止まってから起動し直す
-    const later = START + 12 * HOUR;
-    const second = setup({ store, startedAt: later, now: () => later });
-    second.rest.push(msg("while-down", { timestamp: START + 2 * HOUR, contentType: "video/mp4" }));
+    await first.ingest.idle();
+    expect(first.seen.map((m) => m.message.messageId)).toEqual(["during-mig"]);
+    expect(store.getBackfillState("conv-1", "u-me")?.migrationStatus).toBe("completed");
+
+    // 同じ BOT_MIGRATION_SINCE を持ったまま再起動・再補完しても completed のまま再取得しない
+    const second = setup({
+      store,
+      startedAt: START + 48 * HOUR,
+      now: () => START + 48 * HOUR,
+      migrationSince,
+      legacyOwnerAccountId: "u-me",
+    });
+    second.rest.push(msg("old-again", { timestamp: migrationSince + 100 }));
     await second.ingest.backfill();
     await second.ingest.idle();
-    expect(second.seen.map((m) => m.message.messageId)).toEqual(["while-down"]);
-    expect(store.watchStart("conv-1")).toBe(START);
+    expect(second.seen).toEqual([]);
+    expect(store.getBackfillState("conv-1", "u-me")?.migrationStatus).toBe("completed");
   });
 
-  it("補完でも除外する人の投稿は捨てる", async () => {
-    const { ingest, seen, rest } = setup({ ignoredSenderIds: ["u-ignored"] });
-    rest.push(msg("i1", { senderId: "u-ignored" }), msg("ok"));
+  it("実測 API（beforeTimestamp <=）で 40 件超・ページ境界同時刻タイを漏れなく補完する（M-09）", async () => {
+    const store = openState(":memory:");
+    const migrationSince = START - 100_000;
+    store.ensureWatchStart("conv-1", migrationSince - 100_000);
+
+    const all: Record<string, unknown>[] = [];
+    for (let i = 0; i < 65; i++) {
+      const tsOffset = i === 40 ? 39 : i; // 境界で同時刻タイ
+      const timestamp = START + 50_000 - tsOffset * 2_000;
+      all.push(msg(`m-${String(i).padStart(2, "0")}`, { timestamp }));
+    }
+    const fetchCalls: number[] = [];
+    const { ingest, seen, notes } = setup({
+      store,
+      startedAt: START,
+      migrationSince,
+      legacyOwnerAccountId: "u-me",
+      now: () => START + 100_000,
+      fetchMessages: async (_conv, o) => {
+        fetchCalls.push(o.beforeTimestamp);
+        // 実測どおり包含（<= beforeTimestamp）で返す
+        return all.filter((m) => (m.timestamp as number) <= o.beforeTimestamp).slice(0, o.limit);
+      },
+    });
     await ingest.backfill();
     await ingest.idle();
-    expect(seen.map((m) => m.message.messageId)).toEqual(["ok"]);
+
+    expect(fetchCalls.length).toBeGreaterThanOrEqual(2);
+    expect(notes).toEqual([]);
+    expect(seen.map((m) => m.message.messageId)).toContain("m-39");
+    expect(seen.map((m) => m.message.messageId)).toContain("m-40");
+    expect(store.getBackfillState("conv-1", "u-me")?.incompleteClipSince).toBeNull();
+    expect(store.getBackfillState("conv-1", "u-me")?.incompleteTextSince).toBeNull();
   });
 
-  it("自分の発言は捨てる", async () => {
-    const { ingest, seen, rest } = setup();
-    rest.push(msg("mine", { senderId: "u-me" }));
+  it("途中ページ取得失敗でもページ 1 の新着は処理しつつ未完了を記録して DM 警告する（M-08 / DS-High-6）", async () => {
+    const store = openState(":memory:");
+    const migrationSince = START - 100_000;
+    store.ensureWatchStart("conv-1", migrationSince);
+
+    const page1 = Array.from({ length: BACKFILL_LIMIT }, (_, i) =>
+      msg(`p1-${i}`, { timestamp: START + 50_000 - i * 1000 }),
+    );
+    let call = 0;
+    const { ingest, seen, notes } = setup({
+      store,
+      startedAt: START,
+      migrationSince,
+      legacyOwnerAccountId: "u-me",
+      now: () => START + 60_000,
+      fetchMessages: async () => {
+        call++;
+        if (call === 1) return page1;
+        throw new Error("HTTP 503");
+      },
+    });
     await ingest.backfill();
     await ingest.idle();
-    expect(seen).toEqual([]);
+
+    expect(seen).toHaveLength(BACKFILL_LIMIT);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toMatch(/補完が完了しませんでした/);
+    expect(store.getBackfillState("conv-1", "u-me")?.incompleteClipSince).toBe(migrationSince);
+    expect(store.getBackfillState("conv-1", "u-me")?.incompleteTextSince).toBe(migrationSince);
   });
 
-  it("beforeTimestamp に現在時刻、limit に 40 を渡し、同じ会話は 1 回だけ叩く", async () => {
-    const calls: unknown[] = [];
+  it("補完再試行でクリップ下限（24時間前）がテキスト下限（移行開始点）を侵食しない（H-05）", async () => {
+    const store = openState(":memory:");
+    const clipCursor = START - 1 * HOUR;
+    const migrationSince = START - 2 * HOUR;
+    store.ensureWatchStart("conv-1", START - 48 * HOUR);
+    store.recordProcessed({
+      messageId: "c0",
+      conversationId: "conv-1",
+      kind: "clip",
+      timestamp: clipCursor,
+      result: "posted",
+    });
+
+    // 1 回目は失敗させる → incompleteClipSince = clipCursor - 24h, incompleteTextSince = migrationSince
+    let shouldFail = true;
+    const { ingest, seen } = setup({
+      store,
+      startedAt: START,
+      migrationSince,
+      legacyOwnerAccountId: "u-me",
+      fetchMessages: async () => {
+        if (shouldFail) throw new Error("HTTP 503");
+        return [
+          msg("old-text-10h", { timestamp: START - 10 * HOUR }),
+          msg("old-clip-10h", { timestamp: START - 10 * HOUR, contentType: "video/mp4", type: "collection" }),
+          msg("mig-text", { timestamp: migrationSince + 500 }),
+        ];
+      },
+    });
+    await ingest.backfill();
+    const st = store.getBackfillState("conv-1", "u-me")!;
+    expect(st.incompleteClipSince).toBe(clipCursor - 24 * HOUR);
+    expect(st.incompleteTextSince).toBe(migrationSince);
+
+    // 2 回目成功：10 時間前のクリップは流すが、10 時間前のテキストは移行対象外なので流さない
+    shouldFail = false;
+    await ingest.backfill();
+    await ingest.idle();
+    expect(seen.map((m) => m.message.messageId)).toEqual(["old-clip-10h", "mig-text"]);
+  });
+
+  it("補完開始直後に WS でカーソルが前進して途中で中断しても、固定した未完了範囲が SQLite に残る（H-09）", async () => {
+    const store = openState(":memory:");
+    const migrationSince = START - 3 * HOUR;
+    store.ensureWatchStart("conv-1", START - 48 * HOUR);
+
+    let active = true;
     const { ingest } = setup({
-      groups: [group, { ...group, name: "同じ" }],
-      fetchMessages: async (conv, o) => {
-        calls.push([conv, o]);
+      store,
+      startedAt: START,
+      migrationSince,
+      legacyOwnerAccountId: "u-me",
+      isActive: () => active,
+      fetchMessages: async () => {
+        ingest.onFrame(frame(msg("ws-jump", { timestamp: START + 48 * HOUR })));
+        await new Promise((r) => setTimeout(r, 10));
+        active = false;
         return [];
       },
     });
     await ingest.backfill();
-    expect(calls).toEqual([["conv-1", { limit: 40, beforeTimestamp: START + 10 * HOUR }]]);
-  });
-
-  it("形が違う項目は飛ばして残りを処理し、1 回だけ通知する", async () => {
-    const { ingest, seen, rest, notes } = setup();
-    rest.push({ broken: true }, { broken: true }, msg("ok"));
-    await ingest.backfill();
     await ingest.idle();
-    expect(seen.map((m) => m.message.messageId)).toEqual(["ok"]);
-    expect(notes.length).toBe(1);
+
+    expect(store.getCursor("conv-1", "u-me")).toBe(START + 48 * HOUR);
+    expect(store.getBackfillState("conv-1", "u-me")?.incompleteTextSince).toBe(migrationSince);
   });
 
-  it("取得の例外はそのまま投げる（401 の停止は呼び出し側で扱う）", async () => {
+  it("並行 backfill() は single-flight 化され、SetlogClient の success:false 空配列は SetlogSchemaError になる（H-10・M-10）", async () => {
+    let inFlight = 0;
+    let maxConcurrent = 0;
     const { ingest } = setup({
       fetchMessages: async () => {
-        throw new Error("401");
+        inFlight++;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        await new Promise((r) => setTimeout(r, 20));
+        inFlight--;
+        return [];
       },
     });
-    await expect(ingest.backfill()).rejects.toThrow("401");
+    await Promise.all([ingest.backfill(), ingest.backfill(), ingest.backfill()]);
+    expect(maxConcurrent).toBe(1);
+
+    const client = new SetlogClient({
+      apiKey: "k",
+      token: "t",
+      minIntervalMs: 0,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ success: false, messages: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    });
+    await expect(client.getConversationMessages("conv-1")).rejects.toThrow(SetlogSchemaError);
   });
 });

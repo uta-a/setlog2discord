@@ -1,15 +1,13 @@
 /**
- * クリップとテキストの投稿で共通の部品：投稿内容の型、送信者の名前・アイコン・色の解決、nonce、失敗の扱い。
+ * クリップとテキストの DM 投稿で共通の部品：投稿内容の型、送信者名の解決、nonce、失敗の扱い。
  *
- * 失敗の扱い（設計書7.1・7.2）：
- * - 記録する失敗（failed）：再試行しても変わらないもの。通知する（形の違いは理由ごとに 1 回）
- * - 記録しない失敗（transient）：CDN・Discord の一時的な失敗。通知は 1 件につき 1 回。
- *   残っている間は hasPending() が真になり、receiver が 5 分ごとに補完して拾い直す
+ * - 本人 DM への Bot 投稿に統一（Webhook・未使用アバター取得は行わない）
+ * - DmBlockedError（50007 / 50278）は記録せず休止へ遷移する
  */
 import { createHash } from "node:crypto";
 import type { HandlerResult } from "./ingest";
 import { log } from "./log";
-import type { AvatarImage, Profile } from "./members";
+import type { Profile } from "./members";
 import type { Notifier } from "./status";
 
 /** Discord に添付が大きすぎると断られた。 */
@@ -20,69 +18,78 @@ export class AttachmentTooLargeError extends Error {
   }
 }
 
+/** Discord の DM 送信不可（50007 または 50278）。即座に休止へ遷移する。 */
+export class DmBlockedError extends Error {
+  constructor(public readonly code: 50007 | 50278) {
+    super(`Discord DM delivery blocked (${code})`);
+    this.name = "DmBlockedError";
+  }
+}
+
 export type FileData = { name: string; data: Buffer };
 
 /**
- * クリップの投稿：カード（Components V2 のコンテナ）の中に、送信者の名前 1 行とその下に動画を並べる。
- * 従来の embed には Bot から動画を入れられず、添付は embed の上に出てしまうため。
+ * クリップ・写真・音声の投稿：カード（Components V2 のコンテナ）の中に、送信者名・グループ名とメディアを並べる。
  */
 export type ClipCardPost = {
   layout: "clip";
-  /** setlog の送信者のユーザー ID（Webhook を人ごとに分けるのに使う）。 */
   authorId: string;
   authorName: string;
+  groupName: string;
   /** 動画のタイトル（setlog のキャプション）。名前と動画の間に出す。 */
   caption?: string;
   color?: number;
-  /** 送信者のアイコン。Webhook のアイコンにだけ使う（カードの中には出さない）。 */
-  avatar?: FileData;
   /** 本体（動画・写真・音声）。 */
   video: FileData;
-  /** 音声など、動画・画像の枠では表示できないものはファイルの部品で出す（音声は mp3 にしてある。clips.ts）。 */
+  /** 音声や変換不能な HEIC など、MediaGallery に入らないものはファイルの部品で出す。 */
   asFile?: boolean;
+  /** 同じ DM・現在の接続・同一会話に紐づく返信先の Discord メッセージ ID。 */
+  replyTo?: string;
+  /** 旧サーバー等の切り替え前の投稿への返信である場合に true。 */
+  legacyReply?: boolean;
 };
 
 /** embed 1 つの投稿（テキスト用）。 */
 export type CardPost = {
   layout?: "card";
-  /** setlog の送信者のユーザー ID（Webhook を人ごとに分けるのに使う）。 */
   authorId: string;
   authorName: string;
-  /** embed の本文（Markdown として表示される。呼び出し側で必要ならエスケープする）。 */
+  /** embed の本文（Markdown エスケープ済み・UTF-16 4096 単位以内）。 */
   description: string;
   groupName: string;
   color?: number;
-  /** embed のタイムスタンプ（ms）。Discord が見る人の時刻で表示する。 */
+  /** embed のタイムスタンプ（ms）。 */
   timestamp?: number;
-  /** 送信者のアイコン。Webhook のアイコンにだけ使う（embed には出さない）。 */
-  avatar?: FileData;
   video?: FileData;
-  /** 返信先の Discord のメッセージ ID。 */
+  /** 同じ DM・現在の接続・同一会話に紐づく返信先の Discord メッセージ ID。 */
   replyTo?: string;
 };
 
-/** 投稿 1 件。Discord の組み立ては main.ts がする。 */
+/** 投稿 1 件。Discord の組み立ては main.ts が行う。 */
 export type EmbedPost = ClipCardPost | CardPost;
 
+/** 送信直前の有効性再検査で中止されたことを示すエラー（正常完了と区別する）。 */
+export class DmSendAbortedError extends Error {
+  constructor() {
+    super("DM send aborted because session is no longer allowed");
+    this.name = "DmSendAbortedError";
+  }
+}
+
 export type PostEmbed = (
-  channelId: string,
   post: EmbedPost,
   /** 同じメッセージの再送を Discord 側で弾くための値（25 文字以内）。 */
   nonce: string,
+  opts?: { isActive?: () => boolean },
 ) => Promise<string>;
 
 export type AuthorDeps = {
   profile: (userId: string) => Promise<Profile | undefined>;
-  avatar: (path: string) => Promise<AvatarImage | undefined>;
 };
 
 export const FALLBACK_NAME = "メンバー";
 const NAME_MAX = 64;
 
-/**
- * 友達が自由に付けた名前を 1 行の短い文字列にする（制御文字と文字の向きの制御を除き、64 文字に切る）。
- * embed の author は Markdown を解釈しないので、エスケープはしない。
- */
 export function displayName(raw: string): string {
   const oneLine = raw.replace(/[\p{Cc}\u2028\u2029\u202a-\u202e\u2066-\u2069]+/gu, " ").replace(/\s+/g, " ").trim();
   return [...oneLine].slice(0, NAME_MAX).join("");
@@ -90,10 +97,6 @@ export function displayName(raw: string): string {
 
 const CAPTION_MAX = 200;
 
-/**
- * setlog のキャプション（media.captions[].text。平文）を 1 つの文字列にする。キャプションごとに 1 行。
- * 形が違っても投稿は止めないよう、ここでは検証で落とさず読めるものだけ拾う。制御文字は除き、長すぎれば切る。
- */
 export function captionText(media: unknown): string | undefined {
   const caps = (media as { captions?: unknown } | null | undefined)?.captions;
   if (!Array.isArray(caps)) return undefined;
@@ -105,7 +108,18 @@ export function captionText(media: unknown): string | undefined {
   return [...lines.join("\n")].slice(0, CAPTION_MAX).join("");
 }
 
-/** 種類と messageId から nonce（Discord の上限 25 文字）を作る。 */
+/** サロゲートペアを壊さず UTF-16 コード単位で最大 maxUnits 以下に切り詰める（discord.js の length 検証に合わせる）。 */
+export function truncateUtf16(str: string, maxUnits: number): string {
+  if (str.length <= maxUnits) return str;
+  let end = maxUnits;
+  // 末尾が上位サロゲート単体なら 1 単位戻してペア破壊を防ぐ
+  if (end > 0) {
+    const code = str.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end--;
+  }
+  return str.slice(0, end);
+}
+
 export function makeNonce(kind: "clip" | "text", messageId: string): string {
   return createHash("sha256").update(`${kind}:${messageId}`).digest("base64url").slice(0, 25);
 }
@@ -120,18 +134,16 @@ export function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | undefined
   });
 }
 
-/** 送信者の名前・色・アイコンを引く。待ちすぎたら・失敗したら無しで返す。 */
+/** 送信者の名前・色を引く。待ちすぎたら・失敗したら無しで返す。 */
 export async function resolveAuthor(
   deps: AuthorDeps,
   senderId: string,
   senderName: string | undefined,
   timeoutMs: number,
-): Promise<{ name: string; color?: number; avatar?: FileData }> {
+): Promise<{ name: string; color?: number }> {
   const profile = await withTimeout(deps.profile(senderId), timeoutMs);
-  // 空文字も「無い」とみなす（REST の senderName は空文字で返る。実測 2026-11-19）
   const name = displayName(profile?.name || senderName || "") || FALLBACK_NAME;
-  const icon = profile?.avatarPath ? await withTimeout(deps.avatar(profile.avatarPath), timeoutMs) : undefined;
-  return { name, color: profile?.color, avatar: icon ? { name: `avatar.${icon.ext}`, data: icon.data } : undefined };
+  return { name, color: profile?.color };
 }
 
 export type Outcomes = {
@@ -142,9 +154,7 @@ export type Outcomes = {
 };
 
 export function createOutcomes(notify: Notifier): Outcomes {
-  /** 記録しない失敗で止まっているメッセージ（通知は 1 件につき 1 回）。 */
   const pending = new Set<string>();
-  /** 記録する失敗のうち、形の違いは同じ理由につき 1 回だけ通知する。 */
   const notifiedKeys = new Set<string>();
 
   const done: Outcomes["done"] = (id, r) => {

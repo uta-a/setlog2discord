@@ -125,20 +125,64 @@ export class SetlogClient {
 
   // --- 内部：レート制限付き GET/POST ----------------------------------
 
-  private async throttle(): Promise<void> {
+  private async throttle(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
     const wait = this.lastRequestAt + this.minIntervalMs - Date.now();
-    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    if (wait > 0) {
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          clearTimeout(t);
+          reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+        };
+        const t = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, wait);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+    if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
     this.lastRequestAt = Date.now();
   }
 
-  /** 直列化してレート制限を守る。 */
-  private serialize<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.queue.then(() => fn());
-    this.queue = run.then(
-      () => undefined,
-      () => undefined,
+  /** 直列化してレート制限を守る。signal が中断されたら先行完了を待たずに即座に reject する。 */
+  private serialize<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const abortErr = () => signal?.reason ?? new DOMException("Aborted", "AbortError");
+    if (signal?.aborted) return Promise.reject(abortErr());
+
+    let releaseTurn!: () => void;
+    const prev = this.queue;
+    const myTurn = new Promise<void>((r) => {
+      releaseTurn = r;
+    });
+    this.queue = myTurn;
+
+    const waitPrev = signal
+      ? new Promise<void>((resolve, reject) => {
+          const onAbort = () => reject(abortErr());
+          signal.addEventListener("abort", onAbort, { once: true });
+          prev.then(() => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+          });
+        })
+      : prev;
+
+    return waitPrev.then(
+      async () => {
+        try {
+          if (signal?.aborted) throw abortErr();
+          return await fn();
+        } finally {
+          releaseTurn();
+        }
+      },
+      (err) => {
+        // 先行完了を待ってからキューを解放する（自分の abort で後続を先行と並列にしない）
+        void prev.finally(() => releaseTurn());
+        throw err;
+      },
     );
-    return run;
   }
 
   private headers(withAuth: boolean): Record<string, string> {
@@ -156,7 +200,7 @@ export class SetlogClient {
   private async request<T>(
     endpoint: string,
     schema: z.ZodType<T>,
-    init: RequestInit & { withAuth?: boolean } = {},
+    init: RequestInit & { withAuth?: boolean; onBeforeRequest?: () => void } = {},
   ): Promise<T> {
     return this.call(`${this.baseUrl}${endpoint}`, endpoint, init, async (res) => {
       const parsed = schema.safeParse(await res.json());
@@ -169,15 +213,22 @@ export class SetlogClient {
   private async call<T>(
     url: string,
     endpoint: string,
-    init: RequestInit & { withAuth?: boolean },
+    init: RequestInit & { withAuth?: boolean; onBeforeRequest?: () => void },
     read: (res: Response) => Promise<T>,
   ): Promise<T> {
+    const callerSignal = init.signal ?? undefined;
+    if (callerSignal?.aborted) throw callerSignal.reason ?? new DOMException("Aborted", "AbortError");
     return this.serialize(async () => {
-      await this.throttle();
-      const { withAuth = true, ...rest } = init;
+      await this.throttle(callerSignal);
+      const { withAuth = true, signal: _callerSig, onBeforeRequest, ...rest } = init;
+      if (callerSignal?.aborted) throw callerSignal.reason ?? new DOMException("Aborted", "AbortError");
+      // レート制限・キュー待ちを抜け、実 HTTP リクエスト発行の直前にのみ呼ぶ（M-04 / M-R1）
+      onBeforeRequest?.();
+      const timeoutSignal = AbortSignal.timeout(this.config.timeoutMs ?? 30_000);
+      const combinedSignal = callerSignal ? AbortSignal.any([timeoutSignal, callerSignal]) : timeoutSignal;
       const res = await this.fetchImpl(url, {
-        signal: AbortSignal.timeout(this.config.timeoutMs ?? 30_000),
         ...rest,
+        signal: combinedSignal,
         headers: { ...this.headers(withAuth), ...(rest.headers as Record<string, string>) },
       });
       if (res.status === 401) throw new SetlogAuthError();
@@ -185,7 +236,7 @@ export class SetlogClient {
         throw new SetlogHttpError(res.status, endpoint, await res.text().catch(() => ""));
       }
       return read(res);
-    });
+    }, callerSignal);
   }
 
   // --- 認証 ------------------------------------------------------------
@@ -209,9 +260,9 @@ export class SetlogClient {
     return r.user;
   }
 
-  /** プロフィール。token は返らない（ローテーションしない）ので有効性確認に使う。 */
-  async getProfile(): Promise<User> {
-    const r = await this.request("/user/profile", ProfileResponseSchema, { method: "GET" });
+  /** プロフィール。token は返らない（ローテーションしない）ので有効性・アカウント一致確認に使う。 */
+  async getProfile(opts: { signal?: AbortSignal } = {}): Promise<User> {
+    const r = await this.request("/user/profile", ProfileResponseSchema, { method: "GET", signal: opts.signal });
     return r.user;
   }
 
@@ -267,25 +318,25 @@ export class SetlogClient {
    */
   async getConversationMessages(
     conversationId: string,
-    opts: { limit?: number; beforeTimestamp?: number } = {},
+    opts: { limit?: number; beforeTimestamp?: number; signal?: AbortSignal } = {},
   ): Promise<unknown[]> {
     const q = new URLSearchParams({ limit: String(opts.limit ?? 40) });
     if (opts.beforeTimestamp) q.set("beforeTimestamp", String(opts.beforeTimestamp));
     const r = await this.request(
       `/chat/${conversationId}/messages?${q}`,
-      z.object({ success: z.boolean(), messages: z.array(z.unknown()) }),
-      { method: "GET" },
+      z.object({ success: z.literal(true), messages: z.array(z.unknown()) }),
+      { method: "GET", signal: opts.signal },
     );
     return r.messages;
   }
 
   /** 会話の参加者の公開鍵＋kid（送信時の鍵ラップに使う）。 */
-  async getParticipantKeys(conversationId: string): Promise<ParticipantKey[]> {
+  async getParticipantKeys(conversationId: string, opts: { signal?: AbortSignal } = {}): Promise<ParticipantKey[]> {
     const q = new URLSearchParams({ conversationId });
     const r = await this.request(
       `/chat/message/participantKeys?${q}`,
       ParticipantKeysResponseSchema,
-      { method: "GET" },
+      { method: "GET", signal: opts.signal },
     );
     return r.participants;
   }
@@ -302,6 +353,8 @@ export class SetlogClient {
     refreshesStaleKeys?: boolean;
     /** 返信先の messageId。アプリは空でなければ本文に入れる（gf1.java:44-51。暗号の AAD には入らない）。 */
     parentId?: string;
+    signal?: AbortSignal;
+    onBeforeRequest?: () => void;
   }): Promise<string> {
     const body = {
       type: "chat",
@@ -317,7 +370,7 @@ export class SetlogClient {
     const r = await this.request(
       `/chat/${params.conversationId}/message`,
       SendMessageResponseSchema,
-      { method: "POST", body: JSON.stringify(body) },
+      { method: "POST", body: JSON.stringify(body), signal: params.signal, onBeforeRequest: params.onBeforeRequest },
     );
     return r.messageId;
   }
@@ -328,13 +381,20 @@ export class SetlogClient {
    * 暗号化したメディアの置き場所を発行してもらう（POST {media API}/getUploadURL、vb1.E）。
    * 返る key が media.path に、region が media.region になる。
    */
-  async getUploadUrl(region = MEDIA_REGION): Promise<{ uploadUrl: string; region: string; key: string }> {
+  async getUploadUrl(
+    region = MEDIA_REGION,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<{ uploadUrl: string; region: string; key: string }> {
     const endpoint = "/media/getUploadURL";
     const base = this.config.mediaApiBaseUrl ?? mediaApiBaseUrl(region);
     return this.call(
       `${base}/getUploadURL`,
       endpoint,
-      { method: "POST", body: JSON.stringify({ contentType: "application/octet-stream", region, encrypted: true }) },
+      {
+        method: "POST",
+        body: JSON.stringify({ contentType: "application/octet-stream", region, encrypted: true }),
+        signal: opts.signal,
+      },
       async (res) => {
         let json: unknown = await res.json();
         // API Gateway のプロキシ形式（{ body: "<JSON 文字列>" }）なら中身を使う
@@ -365,14 +425,17 @@ export class SetlogClient {
    * 暗号文を発行された URL に PUT する（dt2）。署名付き URL なので setlog のトークンと x-api-key は送らない。
    * 大きいので直列キューには載せず、タイムアウトも長めにする。
    */
-  async uploadMedia(uploadUrl: string, cipher: Buffer, opts: { timeoutMs?: number } = {}): Promise<void> {
+  async uploadMedia(uploadUrl: string, cipher: Buffer, opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<void> {
+    if (opts.signal?.aborted) throw opts.signal.reason ?? new DOMException("Aborted", "AbortError");
     if (new URL(uploadUrl).protocol !== "https:") throw new Error("uploadUrl が https でない");
+    const timeoutSignal = AbortSignal.timeout(opts.timeoutMs ?? 120_000);
+    const combinedSignal = opts.signal ? AbortSignal.any([timeoutSignal, opts.signal]) : timeoutSignal;
     const res = await this.fetchImpl(uploadUrl, {
       method: "PUT",
       headers: { "Content-Type": "application/octet-stream" },
       body: new Uint8Array(cipher),
       redirect: "error",
-      signal: AbortSignal.timeout(opts.timeoutMs ?? 120_000),
+      signal: combinedSignal,
     });
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});
@@ -394,6 +457,8 @@ export class SetlogClient {
     keys: MessageKeyEntry[];
     media: { path: string; region: string; width?: number; height?: number };
     parentId?: string;
+    signal?: AbortSignal;
+    onBeforeRequest?: () => void;
   }): Promise<string> {
     const { width, height } = params.media;
     const body = {
@@ -418,7 +483,7 @@ export class SetlogClient {
     const r = await this.request(
       `/chat/${params.conversationId}/message`,
       SendMessageResponseSchema,
-      { method: "POST", body: JSON.stringify(body) },
+      { method: "POST", body: JSON.stringify(body), signal: params.signal, onBeforeRequest: params.onBeforeRequest },
     );
     return r.messageId;
   }
@@ -430,7 +495,7 @@ export class SetlogClient {
    * text は絵文字そのもの（暗号化しない）。id はリアクションごとの UUID。factor・scale はアプリの既定値（1）。
    * 応答の形は分かっていないので、2xx なら本文を読まずに成功とする。
    */
-  async addReaction(params: { conversationId: string; messageId: string; text: string }): Promise<void> {
+  async addReaction(params: { conversationId: string; messageId: string; text: string; signal?: AbortSignal }): Promise<void> {
     const endpoint = "/chat/message/addReaction";
     const body = {
       conversationId: params.conversationId,
@@ -440,14 +505,24 @@ export class SetlogClient {
       factor: 1,
       scale: 1,
     };
-    await this.call(`${this.baseUrl}${endpoint}`, endpoint, { method: "POST", body: JSON.stringify(body) }, discardBody);
+    await this.call(
+      `${this.baseUrl}${endpoint}`,
+      endpoint,
+      { method: "POST", body: JSON.stringify(body), signal: params.signal },
+      discardBody,
+    );
   }
 
   /** リアクションを外す（POST /chat/message/removeReaction、q74.H）。どれを外すかは text で決まる。 */
-  async removeReaction(params: { conversationId: string; messageId: string; text: string }): Promise<void> {
+  async removeReaction(params: { conversationId: string; messageId: string; text: string; signal?: AbortSignal }): Promise<void> {
     const endpoint = "/chat/message/removeReaction";
     const body = { conversationId: params.conversationId, messageId: params.messageId, text: params.text };
-    await this.call(`${this.baseUrl}${endpoint}`, endpoint, { method: "POST", body: JSON.stringify(body) }, discardBody);
+    await this.call(
+      `${this.baseUrl}${endpoint}`,
+      endpoint,
+      { method: "POST", body: JSON.stringify(body), signal: params.signal },
+      discardBody,
+    );
   }
 }
 

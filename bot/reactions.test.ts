@@ -20,31 +20,50 @@ function setup(over: Partial<ReactionSyncDeps> = {}) {
       notices.push(t);
     },
     isHalted: () => false,
+    isActive: () => true,
     ...over,
   });
   return { sync, calls, notices };
 }
 
-describe("createReactionSync", () => {
-  it("友達の投稿に付けた・外した絵文字を、その投稿の会話とメッセージに送る", async () => {
-    const { sync, calls, notices } = setup();
-    await sync("d-clip", "😂", "add");
-    await sync("d-clip", "😂", "remove");
-    expect(calls).toEqual([
-      { action: "add", p: { conversationId: "conv-collection", messageId: "m-clip", text: "😂" } },
-      { action: "remove", p: { conversationId: "conv-collection", messageId: "m-clip", text: "😂" } },
-    ]);
-    expect(notices).toEqual([]);
+describe("createReactionSync（DM専用）", () => {
+  it("素早い追加→解除の並行呼び出しでも順序が入れ替わらず直列実行される（DS-Low-4）", async () => {
+    const order: string[] = [];
+    const { sync } = setup({
+      addReaction: async () => {
+        order.push("add-start");
+        await new Promise((r) => setTimeout(r, 20));
+        order.push("add-end");
+      },
+      removeReaction: async () => {
+        order.push("remove-start");
+        order.push("remove-end");
+      },
+    });
+    await Promise.all([sync("d-clip", "😂", "add"), sync("d-clip", "😂", "remove")]);
+    expect(order).toEqual(["add-start", "add-end", "remove-start", "remove-end"]);
   });
 
-  it("友達の投稿でなければ黙って無視する", async () => {
-    const { sync, calls, notices } = setup();
-    await sync("d-my-own-or-status", "😂", "add");
-    expect(calls).toEqual([]);
-    expect(notices).toEqual([]);
+  it("非アクティブ時・自分の発言・操作案内は無視し、DB 照合失敗時は onFatalDbError を呼ぶ", async () => {
+    let fatalCalled = false;
+    const s = setup({
+      lookup: () => {
+        throw new Error("SQLITE_CORRUPT");
+      },
+      onFatalDbError: () => {
+        fatalCalled = true;
+      },
+    });
+    await s.sync("d-clip", "😂", "add");
+    expect(fatalCalled).toBe(true);
+    expect(s.calls).toEqual([]);
+
+    const inactive = setup({ isActive: () => false });
+    await inactive.sync("d-clip", "😂", "add");
+    expect(inactive.calls).toEqual([]);
   });
 
-  it("失敗したら理由を #bot-status に知らせ、送り直さない", async () => {
+  it("失敗時は自動再送せず通知する", async () => {
     let n = 0;
     const s = setup({
       addReaction: async () => {
@@ -62,12 +81,5 @@ describe("createReactionSync", () => {
       "Could not add the reaction ❤️ on setlog (HTTP 500).",
       "Could not remove the reaction ❤️ on setlog (setlog token has expired).",
     ]);
-  });
-
-  it("受信を止めている間は送らずに知らせる", async () => {
-    const s = setup({ isHalted: () => true });
-    await s.sync("d-clip", "✨", "add");
-    expect(s.calls).toEqual([]);
-    expect(s.notices[0]).toMatch(/receiving is stopped/);
   });
 });

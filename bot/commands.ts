@@ -1,16 +1,40 @@
 /**
- * スラッシュコマンドの定義。登録は起動時には行わない（Discord に一度登録すれば残る。起動のたびに登録すると、
- * 再起動を繰り返したときに頻度制限で起動が数十秒遅れた）。中身を変えたら tools/register-commands.ts で登録し直す。
+ * スラッシュコマンドの定義（Discord DM 専用設計 §6）。
+ *
+ * - グローバル登録・USER_INSTALL・BOT_DM 限定
+ * - 起動時には再登録しない（tools/register-commands.ts で差分登録する）
+ * - 実行時の本人確認は毎回ハンドラ側で行う
  */
-import { InteractionContextType, PermissionFlagsBits } from "discord.js";
+import { ApplicationCommandType, ApplicationIntegrationType, InteractionContextType } from "discord.js";
 
-/** setlog にすぐつなぎ直すコマンド（スマホのアプリに配信先を取られたとき用）。 */
-export const RECONNECT_COMMAND = {
-  name: "reconnect",
-  description: "setlog にすぐつなぎ直す（取りこぼし分も補完する）",
-  // サーバー管理者だけに見せる（実際に使えるのは ownerUserId だけ）
-  defaultMemberPermissions: PermissionFlagsBits.Administrator,
-  contexts: [InteractionContextType.Guild],
+export type ManagedCommandDefinition = {
+  name: string;
+  description: string;
+  type: ApplicationCommandType.ChatInput;
+  integrationTypes: ApplicationIntegrationType[];
+  contexts: InteractionContextType[];
+  /** 引数なしコマンドであることを明示し、不要な既存オプションの残留を検知・除去する。 */
+  options: [];
 };
 
-export const COMMANDS = [RECONNECT_COMMAND];
+/** 本人との 1 対 1 DM で setlog との送受信を開始・再開するコマンド。 */
+export const START_COMMAND: ManagedCommandDefinition = {
+  name: "start",
+  description: "setlog との DM 送受信を開始・再開する",
+  type: ApplicationCommandType.ChatInput,
+  integrationTypes: [ApplicationIntegrationType.UserInstall],
+  contexts: [InteractionContextType.BotDM],
+  options: [],
+};
+
+/** setlog にすぐつなぎ直すコマンド（有効時のみ。休止は解除しない）。 */
+export const RECONNECT_COMMAND: ManagedCommandDefinition = {
+  name: "reconnect",
+  description: "setlog にすぐつなぎ直す（有効時のみ。休止は解除しない）",
+  type: ApplicationCommandType.ChatInput,
+  integrationTypes: [ApplicationIntegrationType.UserInstall],
+  contexts: [InteractionContextType.BotDM],
+  options: [],
+};
+
+export const COMMANDS: ManagedCommandDefinition[] = [START_COMMAND, RECONNECT_COMMAND];

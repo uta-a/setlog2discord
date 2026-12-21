@@ -195,8 +195,8 @@ export const ConversationsResponseSchema = z.object({
   lastEvaluatedKey: z.string().nullable(),
 });
 
-/** 送信レスポンス。 */
+/** 送信レスポンス。success === true かつ非空の messageId を必須とする。 */
 export const SendMessageResponseSchema = z.object({
-  success: z.boolean(),
-  messageId: z.string(),
+  success: z.literal(true),
+  messageId: z.string().min(1),
 });

@@ -1,49 +1,53 @@
 /**
- * Bot のエントリポイント。
+ * Bot のエントリポイント（Discord DM 専用設計）。
  *
- * 起動時に設定を読み、Discord に接続し、次を確かめてから #bot-status に起動を通知する。
- * - 設定した guild 以外に入っていたら退出する（以後も guildCreate で即退出）
- * - 設定したチャンネルが実在し、送信できる
- * 確認が通ったら setlog の受信（B1）を始める。
- *
- * 使い方: pnpm start
- *   環境変数 DISCORD_TOKEN・SETLOG_TOKEN・SETLOG_USER_ID・SETLOG_X_API_KEY、設定ファイル bot.config.json、
- *   鍵バックアップ .secrets.keybackup.json とパスフレーズ .secrets.passphrase（BOT_KEY_BACKUPS・BOT_PASSPHRASE_FILE で変更可）。
- *   設定ファイルの場所は BOT_CONFIG、状態ストアの場所は BOT_STATE（既定 data/state.sqlite）で変えられる。
+ * - 本人と Bot の 1 対 1 DM を 1 つの setlog グループに直結する
+ * - サーバー権限確認・自動退出・Webhook・起動時コマンド登録は行わない
+ * - 単一プロセスロックを取り、起動・/start・休止・停止を直列化する
+ * - 通常の起動・停止はローカルログのみ
  */
 import { readFileSync } from "node:fs";
 import {
   ChannelType,
   Client,
+  ContainerBuilder,
   DiscordAPIError,
+  EmbedBuilder,
   Events,
   GatewayIntentBits,
-  ContainerBuilder,
-  EmbedBuilder,
-  escapeMarkdown,
   MessageFlags,
-  MessageReferenceType,
+  Partials,
+  escapeMarkdown,
   type MessageCreateOptions,
   type MessageReaction,
   type PartialMessageReaction,
   type PartialUser,
-  Partials,
-  PermissionFlagsBits,
   type User,
-  type Webhook,
 } from "discord.js";
-import { RECONNECT_COMMAND } from "./commands";
-import { AttachmentTooLargeError, type PostEmbed } from "./posting";
-import { ConfigError, configuredChannels, loadConfig, type BotConfig } from "./config";
-import { canUseCommand, channelProblems, guildsToLeave, reactionEmoji, sendTarget, type ChannelInfo } from "./guard";
+import { SetlogAuthError, SetlogClient } from "../lib/setlog/client";
 import { downloadAttachment } from "./attachments";
-import { MAX_MEDIA_BYTES, SendError, type OutgoingPart } from "./sender";
+import { RECONNECT_COMMAND, START_COMMAND } from "./commands";
+import { ConfigError, loadConfig, type BotConfig } from "./config";
+import {
+  createDmController,
+  type DmCommandContext,
+  type VerifyOwnerDmResult,
+  type VerifySetlogAccountResult,
+} from "./controller";
+import { canUseDmCommand, dmDeliveryBlockedCode } from "./guard";
 import { loadKeyring } from "./keys";
-import { log } from "./log";
+import { acquireProcessLock, type ProcessLock } from "./lock";
+import { log, safeErrorSummary } from "./log";
+import { AttachmentTooLargeError, DmBlockedError, DmSendAbortedError, type PostEmbed } from "./posting";
 import type { ReactionAction } from "./reactions";
-import { startReceiver, type Receiver } from "./receiver";
-import { createNotifier } from "./status";
-import { createWebhookDirectory, discordChannelHooks, replyLine, webhookUsername, type WebhookDirectory } from "./webhooks";
+import { startReceiver } from "./receiver";
+import { MAX_MEDIA_BYTES, type OutgoingPart } from "./sender";
+import { openState, type StateStore } from "./state";
+import { createDmNotifier } from "./status";
+import { LEGACY_REPLY_HEADER } from "./texts";
+
+const DEFAULT_COLOR = 0x8a8f98;
+const SHUTDOWN_DRAIN_TIMEOUT_MS = 10_000;
 
 function readConfig(): BotConfig {
   const path = process.env.BOT_CONFIG ?? "bot.config.json";
@@ -56,83 +60,129 @@ function readConfig(): BotConfig {
   return loadConfig(process.env, text);
 }
 
-async function channelInfo(client: Client, id: string): Promise<ChannelInfo | null> {
-  try {
-    const ch = await client.channels.fetch(id);
-    if (!ch) return null;
-    const guildId = "guildId" in ch ? ch.guildId : null;
-    const isText = ch.type === ChannelType.GuildText;
-    let canSend = false;
-    if (isText && client.user) {
-      const perms = ch.permissionsFor(client.user);
-      canSend = !!perms?.has([
-        PermissionFlagsBits.ViewChannel,
-        PermissionFlagsBits.SendMessages,
-        PermissionFlagsBits.AttachFiles,
-        PermissionFlagsBits.EmbedLinks,
-        // 送れなかったときに元の発言へ返信するため
-        PermissionFlagsBits.ReadMessageHistory,
-      ]);
-    }
-    return { guildId, isText, canSend };
-  } catch {
-    return null;
+function parseMigrationSince(raw: string | undefined): number | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isSafeInteger(n) && n > 0) return n;
   }
+  const parsed = Date.parse(trimmed);
+  if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  throw new ConfigError("環境変数 BOT_MIGRATION_SINCE の形式が不正（エポック ms または ISO 8601 時刻を指定してください）");
 }
 
-/** Discord の「添付が大きすぎる」（HTTP 413・JSON コード 40005）。 */
 function isTooLarge(e: unknown): boolean {
   return e instanceof DiscordAPIError && (e.status === 413 || e.code === 40005);
 }
 
-/** 投稿の左の色。tintColor が無い人の既定色。 */
-const DEFAULT_COLOR = 0x8a8f98;
-
-/** Discord の「Webhook が無い」（JSON コード 10015）。 */
-function isUnknownWebhook(e: unknown): boolean {
-  return e instanceof DiscordAPIError && e.code === 10015;
+async function resolveDmChannelMeta(
+  client: Client,
+  channelId: string | null,
+  existingChannel: {
+    type?: ChannelType;
+    partial?: boolean;
+    fetch?: () => Promise<unknown>;
+    recipientId?: string | null;
+    recipient?: { id: string } | null;
+  } | null,
+): Promise<{ channelType: ChannelType | null; recipientId: string | null }> {
+  let ch = existingChannel;
+  try {
+    if (ch?.partial && typeof ch.fetch === "function") {
+      ch = (await ch.fetch()) as typeof ch;
+    } else if (!ch && channelId) {
+      ch = (await client.channels.fetch(channelId)) as typeof ch;
+    }
+  } catch {
+    return { channelType: ch?.type ?? null, recipientId: null };
+  }
+  if (!ch) return { channelType: null, recipientId: null };
+  const channelType = ch.type ?? null;
+  const recipientId = channelType === ChannelType.DM ? (ch.recipientId ?? ch.recipient?.id ?? null) : null;
+  return { channelType, recipientId };
 }
 
-/**
- * クリップ（カードの中に名前と動画）とテキスト（embed）を投稿する。
- * 通知に友達の名前が出るよう、Webhook が使えれば username を友達の名前にして Webhook で投稿する（webhooks.ts）。
- * 使えなければ Bot として投稿する。
- */
-function embedPoster(client: Client, hooks: WebhookDirectory<Webhook>): PostEmbed {
-  return async (channelId, post, nonce) => {
-    const ch = await client.channels.fetch(channelId);
-    if (!ch?.isSendable()) throw new Error("投稿先のチャンネルに送信できない");
+/** キャッシュを避けて（force: true）本人との 1 対 1 DM チャンネルを独立検証する（M-02）。 */
+async function verifyOwnerDm(client: Client, dmChannelId: string, ownerUserId: string): Promise<VerifyOwnerDmResult> {
+  try {
+    const ch = await client.channels.fetch(dmChannelId, { force: true });
+    if (!ch) return { ok: false, kind: "mismatch", reason: "DM チャンネルが見つかりません" };
+    if (ch.type !== ChannelType.DM) return { ok: false, kind: "mismatch", reason: "1 対 1 DM チャンネルではありません" };
+    const recipientId = ch.recipientId ?? ch.recipient?.id ?? null;
+    if (recipientId !== ownerUserId) {
+      return { ok: false, kind: "mismatch", reason: "DM の相手が設定した本人と一致しません" };
+    }
+    const user = await client.users.fetch(ownerUserId, { force: true });
+    const ownerDm = await user.createDM(true);
+    if (ownerDm.id !== dmChannelId) {
+      return { ok: false, kind: "mismatch", reason: "本人の DM チャンネル ID が一致しません" };
+    }
+    return { ok: true, dmChannelId: ownerDm.id };
+  } catch (e) {
+    const blocked = dmDeliveryBlockedCode(e);
+    if (blocked !== null) return { ok: false, kind: "blocked", code: blocked };
+    if (e instanceof DiscordAPIError && (e.code === 10003 || e.code === 10013)) {
+      return { ok: false, kind: "mismatch", reason: `Discord error ${e.code}` };
+    }
+    return { ok: false, kind: "transient", reason: safeErrorSummary(e) };
+  }
+}
+
+async function verifySetlogAccount(config: BotConfig): Promise<VerifySetlogAccountResult> {
+  const client = new SetlogClient({ apiKey: config.setlog.apiKey, token: config.setlog.token });
+  try {
+    const profile = await client.getProfile();
+    return { ok: true, userId: profile.userId };
+  } catch (e) {
+    if (e instanceof SetlogAuthError) {
+      return { ok: false, kind: "auth", reason: "setlog_auth" };
+    }
+    return { ok: false, kind: "transient", reason: safeErrorSummary(e) };
+  }
+}
+
+/** 本人 DM へ Bot 名義でクリップ（Components V2）とテキスト（Embed）を投稿する。channels.fetch 後にもセッション＋receiver 内部の有効性を再検査する（M-01 / High-01）。 */
+function embedPoster(client: Client, dmChannelId: string, isActive: () => boolean): PostEmbed {
+  return async (post, nonce, callOpts) => {
+    const stillActive = () => isActive() && (callOpts?.isActive ? callOpts.isActive() : true);
+    if (!stillActive()) throw new DmSendAbortedError();
+    const ch = await client.channels.fetch(dmChannelId);
+    if (!stillActive()) throw new DmSendAbortedError();
+    if (!ch || ch.type !== ChannelType.DM || !ch.isSendable()) {
+      throw new Error("投稿先の DM チャンネルに送信できない");
+    }
     const common = { allowedMentions: { parse: [], repliedUser: false } } as const;
     let payload: Omit<MessageCreateOptions, "nonce" | "reply" | "stickers" | "forward" | "sharedClientTheme">;
     let replyTo: string | undefined;
+
     if (post.layout === "clip") {
-      // 名前は友達が自由に付けられるので、書式・リンクとして解釈させない
-      const name = escapeMarkdown(post.authorName, { heading: true, maskedLink: true, bulletedList: true, numberedList: true });
+      const esc = (s: string) =>
+        escapeMarkdown(s, { heading: true, maskedLink: true, bulletedList: true, numberedList: true });
       const card = new ContainerBuilder().setAccentColor(post.color ?? DEFAULT_COLOR);
-      // アイコンはカードの中に出さない（Webhook の投稿者のアイコンになるので。2026-11-19 に決めた）
-      card.addTextDisplayComponents((t) => t.setContent(`**${name}**`));
+      card.addTextDisplayComponents((t) => t.setContent(`**${esc(post.authorName)}** · ${esc(post.groupName)}`));
+      if (post.legacyReply) {
+        card.addTextDisplayComponents((t) => t.setContent(LEGACY_REPLY_HEADER));
+      }
       if (post.caption) {
-        // 動画のタイトル（setlog のキャプション）は名前の下、動画の上に見出しで出す。友達が自由に書けるので書式として解釈させない
         const title = post.caption
           .split("\n")
-          .map((line) => `### ${escapeMarkdown(line, { heading: true, maskedLink: true, bulletedList: true, numberedList: true })}`)
+          .map((line) => `### ${esc(line)}`)
           .join("\n");
         card.addTextDisplayComponents((t) => t.setContent(title));
       }
       if (post.asFile) {
-        // 音声は動画・画像の枠（MediaGallery）に入らないので、ファイルの部品で出す。
-        // その場で再生できるのは mp3 など（m4a はファイルのリンクになる）なので、clips.ts で mp3 に変換してある
         card.addFileComponents((f) => f.setURL(`attachment://${post.video.name}`));
       } else {
         card.addMediaGalleryComponents((g) => g.addItems((i) => i.setURL(`attachment://${post.video.name}`)));
       }
-      const files = [{ attachment: post.video.data, name: post.video.name }];
       payload = {
         ...common,
         components: [card],
-        files,
+        files: [{ attachment: post.video.data, name: post.video.name }],
         flags: MessageFlags.IsComponentsV2,
       };
+      replyTo = post.replyTo;
     } else {
       const embed = new EmbedBuilder()
         .setAuthor({ name: post.authorName })
@@ -140,31 +190,12 @@ function embedPoster(client: Client, hooks: WebhookDirectory<Webhook>): PostEmbe
         .setColor(post.color ?? DEFAULT_COLOR)
         .setFooter({ text: post.groupName });
       if (post.timestamp !== undefined) embed.setTimestamp(post.timestamp);
-      // アイコンは embed に出さない（Webhook の投稿者のアイコンになるので）
       const files = post.video ? [{ attachment: post.video.data, name: post.video.name }] : [];
       payload = { ...common, embeds: [embed], files };
       replyTo = post.replyTo;
     }
+
     try {
-      const hook = await hooks.get(channelId, { userId: post.authorId, avatar: post.avatar?.data });
-      if (hook) {
-        let body = payload;
-        if (replyTo && "guildId" in ch && ch.guildId) {
-          // Webhook は Discord の返信を作れないので、返信先へのリンクを本文の上に足す
-          const [embed] = payload.embeds as EmbedBuilder[];
-          const line = replyLine(ch.guildId, channelId, replyTo);
-          body = { ...payload, embeds: [EmbedBuilder.from(embed).setDescription(`${line}\n${embed.data.description ?? ""}`)] };
-        }
-        try {
-          // Webhook には nonce が無いので、応答が失われて送り直すと二重に投稿されうる（頻度は低いので許容する）
-          return (await hook.send({ ...body, username: webhookUsername(post.authorName), withComponents: post.layout === "clip" })).id;
-        } catch (e) {
-          if (!isUnknownWebhook(e)) throw e;
-          // Webhook が消されていた。次は探し直し、今回は Bot として投稿する
-          hooks.forget(channelId);
-        }
-      }
-      // 応答が失われて送り直したときに、Discord 側で同じメッセージの二重投稿を弾く
       return (
         await ch.send({
           ...payload,
@@ -174,193 +205,292 @@ function embedPoster(client: Client, hooks: WebhookDirectory<Webhook>): PostEmbe
         })
       ).id;
     } catch (e) {
+      const blocked = dmDeliveryBlockedCode(e);
+      if (blocked !== null) throw new DmBlockedError(blocked);
       if (isTooLarge(e)) throw new AttachmentTooLargeError();
       throw e;
     }
   };
 }
 
+async function sendNormalDm(
+  client: Client,
+  dmChannelId: string,
+  content: string,
+  opts?: { isAllowed?: () => boolean },
+): Promise<void> {
+  if (opts?.isAllowed && !opts.isAllowed()) throw new DmSendAbortedError();
+  const ch = await client.channels.fetch(dmChannelId);
+  if (opts?.isAllowed && !opts.isAllowed()) throw new DmSendAbortedError();
+  if (!ch || ch.type !== ChannelType.DM || !ch.isSendable()) {
+    throw new Error("DM チャンネルに送信できない");
+  }
+  await ch.send({ content, allowedMentions: { parse: [], repliedUser: false } });
+}
+
+async function replyToDmMessage(
+  client: Client,
+  dmChannelId: string,
+  messageId: string,
+  content: string,
+  opts?: { isAllowed?: () => boolean },
+): Promise<void> {
+  if (opts?.isAllowed && !opts.isAllowed()) throw new DmSendAbortedError();
+  const ch = await client.channels.fetch(dmChannelId);
+  if (opts?.isAllowed && !opts.isAllowed()) throw new DmSendAbortedError();
+  if (!ch || ch.type !== ChannelType.DM || !ch.isSendable()) {
+    throw new Error("DM チャンネルに返信できない");
+  }
+  await ch.send({
+    content,
+    allowedMentions: { parse: [], repliedUser: false },
+    reply: { messageReference: messageId, failIfNotExists: false },
+  });
+}
+
 async function main(): Promise<void> {
-  const startedAt = Date.now();
   const config = readConfig();
+  const migrationSince = parseMigrationSince(process.env.BOT_MIGRATION_SINCE);
+  const migrationAccountRaw = process.env.BOT_MIGRATION_ACCOUNT_ID?.trim();
+  if (migrationAccountRaw && migrationAccountRaw !== config.setlog.userId) {
+    throw new ConfigError("環境変数 BOT_MIGRATION_ACCOUNT_ID が SETLOG_USER_ID と一致しません");
+  }
+  const legacyOwnerAccountId = migrationAccountRaw || undefined;
+  const statePath = process.env.BOT_STATE ?? "data/state.sqlite";
+
+  let lock: ProcessLock | null = null;
+  if (statePath !== ":memory:") {
+    lock = acquireProcessLock(`${statePath}.lock`);
+    process.on("exit", () => lock?.release());
+  }
+
+  let store: StateStore;
+  try {
+    store = openState(statePath);
+  } catch (e) {
+    lock?.release();
+    throw new Error(`状態ストアを開けません（安全のため停止）: ${safeErrorSummary(e)}`);
+  }
+
   const keyring = loadKeyring(process.env);
   log.info(`鍵を復元（${keyring.size} 件）`);
-  let receiver: Receiver | null = null;
-  // 発言の本文を読むので MessageContent が要る（Developer Portal で有効にしておく。設計書6章）。
-  // リアクションの同期（設計書7.5）には GuildMessageReactions が要る。再起動前の投稿はキャッシュに無いので、
-  // Partials を有効にして、キャッシュに無いメッセージへのリアクションも受け取る（使うのは ID と絵文字だけ）
-  const client = new Client({
-    intents: [
-      GatewayIntentBits.Guilds,
-      GatewayIntentBits.GuildMessages,
-      GatewayIntentBits.MessageContent,
-      GatewayIntentBits.GuildMessageReactions,
-    ],
-    partials: [Partials.Message, Partials.Reaction, Partials.User],
-  });
-  const notify = createNotifier(client, config.statusChannelId);
 
-  // Discord → setlog（B4）。送るのは chat チャンネルでの自分の発言だけ。失敗したときだけ返信で知らせる
+  const client = new Client({
+    intents: [GatewayIntentBits.DirectMessages, GatewayIntentBits.DirectMessageReactions],
+    partials: [Partials.Channel, Partials.Message, Partials.Reaction, Partials.User],
+  });
+
+  let controller: ReturnType<typeof createDmController> | null = null;
+
   client.on(Events.MessageCreate, async (msg) => {
-    const group = sendTarget(
-      {
-        guildId: msg.guildId,
-        channelId: msg.channelId,
-        authorId: msg.author.id,
-        isBot: msg.author.bot,
-        isWebhook: msg.webhookId !== null,
-        isSystem: msg.system,
-      },
-      config,
+    if (!controller) return;
+    if (msg.guildId !== null) return;
+    if (msg.author.bot || msg.webhookId !== null || msg.system) return;
+    if (msg.author.id !== config.ownerUserId) return;
+
+    const { channelType, recipientId } = await resolveDmChannelMeta(
+      client,
+      msg.channelId,
+      msg.channel as Parameters<typeof resolveDmChannelMeta>[2],
     );
-    if (!group) return;
-    const fail = (reason: string) =>
-      msg
-        .reply({ content: `Not sent: ${reason}`, allowedMentions: { parse: [], repliedUser: false } })
-        .catch((e) => log.warn(`失敗の返信に失敗: ${e instanceof Error ? e.message : String(e)}`));
-    if (msg.stickers.size > 0) {
-      await fail("stickers cannot be sent (text, images and videos can)");
-      return;
-    }
-    if (!receiver) {
-      await fail("the bot is still starting up");
-      return;
-    }
-    // Discord の返信は setlog の返信にする（転送は返信ではないので、参照を持っていても使わない）
-    const replyTo =
-      msg.reference?.type === MessageReferenceType.Default ? (msg.reference.messageId ?? undefined) : undefined;
-    // メンションは <@id> ではなく表示名にして送る。添付だけの発言ならテキストは送らない
-    const text = msg.cleanContent.trim();
+    const text = msg.content.trim();
     const parts: OutgoingPart[] = [
-      ...(text || msg.attachments.size === 0 ? [{ kind: "text" as const, text: msg.cleanContent }] : []),
+      ...(text ? [{ kind: "text" as const, text: msg.content }] : []),
       ...msg.attachments.map(
         (a): OutgoingPart => ({
           kind: "media",
           name: a.name,
-          // Discord は「image/jpeg; charset=...」のように付けることがあるので、MIME の部分だけを見る
           mimeType: a.contentType?.split(";")[0].trim() ?? null,
           size: a.size,
+          url: a.url,
           width: a.width,
           height: a.height,
           load: () => downloadAttachment(a.url, { maxBytes: MAX_MEDIA_BYTES }),
         }),
       ),
     ];
-    try {
-      await receiver.send(group.chatConversationId, parts, msg.id, replyTo);
-    } catch (e) {
-      if (e instanceof SendError) await fail(e.message);
-      else {
-        log.error(`送信で想定外のエラー: ${e instanceof Error ? e.message : String(e)}`);
-        await fail("unexpected error");
-      }
-    }
+
+    await controller.handleDmMessage({
+      messageId: msg.id,
+      guildId: msg.guildId,
+      channelId: msg.channelId,
+      channelType,
+      recipientId,
+      authorId: msg.author.id,
+      isBot: msg.author.bot,
+      isWebhook: msg.webhookId !== null,
+      isSystem: msg.system,
+      isInteraction: msg.interactionMetadata !== null,
+      messageType: msg.type,
+      hasReference: msg.reference !== null,
+      referenceType: msg.reference?.type ?? null,
+      referenceMessageId: msg.reference?.messageId ?? null,
+      referenceChannelId: msg.reference?.channelId ?? null,
+      referenceGuildId: msg.reference?.guildId ?? null,
+      hasMessageSnapshots: msg.messageSnapshots.size > 0,
+      hasStickers: msg.stickers.size > 0,
+      createdTimestamp: msg.createdTimestamp,
+      parts,
+    });
   });
 
-  // Discord → setlog のリアクション（設計書7.5）。友達の投稿への自分のリアクションだけを同期する
   const onReaction = (action: ReactionAction) => async (reaction: MessageReaction | PartialMessageReaction, user: User | PartialUser) => {
-    const emoji = reactionEmoji(
-      {
-        guildId: reaction.message.guildId,
-        channelId: reaction.message.channelId,
-        userId: user.id,
-        emojiId: reaction.emoji.id,
-        emojiName: reaction.emoji.name,
-      },
-      config,
+    if (!controller) return;
+    if (reaction.message.guildId !== null) return;
+    if (user.id !== config.ownerUserId) return;
+    if (user.bot) return;
+
+    const { channelType, recipientId } = await resolveDmChannelMeta(
+      client,
+      reaction.message.channelId,
+      reaction.message.channel as Parameters<typeof resolveDmChannelMeta>[2],
     );
-    if (!emoji || !receiver) return;
+
     try {
-      await receiver.react(reaction.message.id, emoji, action);
+      await controller.handleDmReaction(
+        {
+          guildId: reaction.message.guildId,
+          channelId: reaction.message.channelId,
+          channelType,
+          recipientId,
+          userId: user.id,
+          isBot: Boolean(user.bot),
+          emojiId: reaction.emoji.id,
+          emojiName: reaction.emoji.name,
+          messageId: reaction.message.id,
+        },
+        action,
+      );
     } catch (e) {
-      log.error(`リアクションの同期で想定外のエラー: ${e instanceof Error ? e.message : String(e)}`);
+      log.error(`リアクションの同期で想定外のエラー: ${safeErrorSummary(e)}`);
     }
   };
   client.on(Events.MessageReactionAdd, onReaction("add"));
   client.on(Events.MessageReactionRemove, onReaction("remove"));
 
   client.on(Events.InteractionCreate, async (interaction) => {
-    if (!interaction.isChatInputCommand() || interaction.commandName !== RECONNECT_COMMAND.name) return;
+    if (!interaction.isChatInputCommand()) return;
+    if (interaction.commandName !== START_COMMAND.name && interaction.commandName !== RECONNECT_COMMAND.name) return;
+
     try {
-      if (!canUseCommand({ guildId: interaction.guildId, userId: interaction.user.id }, config)) {
-        await interaction.reply({ content: "You cannot use this command.", flags: MessageFlags.Ephemeral });
+      const { channelType, recipientId } =
+        interaction.guildId === null
+          ? await resolveDmChannelMeta(
+              client,
+              interaction.channelId,
+              interaction.channel as Parameters<typeof resolveDmChannelMeta>[2],
+            )
+          : { channelType: interaction.channel?.type ?? null, recipientId: null };
+
+      const ctx: DmCommandContext = {
+        userId: interaction.user.id,
+        guildId: interaction.guildId,
+        channelId: interaction.channelId,
+        channelType,
+        recipientId,
+      };
+
+      if (!canUseDmCommand(ctx, config.ownerUserId)) {
+        await interaction.reply({ content: "このコマンドは本人の 1 対 1 DM でのみ使用できます。", flags: MessageFlags.Ephemeral });
         return;
       }
-      const r = receiver?.reconnect() ?? "not-connected";
-      const text = {
-        reconnecting: "Reconnected to setlog. Fetching any missed messages.",
-        "not-connected": "Not connected to setlog (retrying automatically).",
-        halted: "Receiving is stopped (see #bot-status).",
-      }[r];
-      log.info(`/reconnect: ${r}`);
-      await interaction.reply({ content: text, flags: MessageFlags.Ephemeral });
+
+      if (!controller) {
+        await interaction.reply({ content: "Bot は起動処理中です。少し待ってから再度お試しください。", flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const res =
+        interaction.commandName === START_COMMAND.name
+          ? await controller.handleStartCommand(ctx)
+          : await controller.handleReconnectCommand(ctx);
+      await interaction.editReply({ content: res.content });
     } catch (e) {
-      log.warn(`/reconnect の応答に失敗: ${e instanceof Error ? e.message : String(e)}`);
+      log.warn(`/${interaction.commandName} の応答に失敗: ${safeErrorSummary(e)}`);
     }
-  });
-
-  client.on(Events.GuildCreate, async (guild) => {
-    if (guild.id === config.guildId) return;
-    log.warn(`設定外の guild に追加されたので退出する: ${guild.id}`);
-    await guild.leave().catch((e) => log.error(`退出に失敗: ${String(e)}`));
-  });
-
-  client.once(Events.ClientReady, async (c) => {
-    log.info(`Discord に接続: ${c.user.tag}`);
-
-    for (const id of guildsToLeave([...c.guilds.cache.keys()], config.guildId)) {
-      log.warn(`設定外の guild から退出する: ${id}`);
-      await c.guilds.cache.get(id)?.leave().catch((e) => log.error(`退出に失敗: ${String(e)}`));
-    }
-    if (!c.guilds.cache.has(config.guildId)) {
-      log.error("設定した guild に Bot が参加していない。招待してから再起動する");
-      await shutdown(1);
-      return;
-    }
-
-    const channels = await Promise.all(
-      configuredChannels(config).map(async (ch) => ({ ...ch, info: await channelInfo(c, ch.id) })),
-    );
-    const problems = channelProblems(channels, config.guildId);
-    if (problems.length > 0) {
-      for (const p of problems) log.error(p);
-      await notify(`Configuration problems found:\n${problems.map((p) => `- ${p}`).join("\n")}`);
-      await shutdown(1);
-      return;
-    }
-
-    log.info(`準備完了（グループ ${config.groups.length} 件）`);
-    await notify(`Started (${config.groups.length} group(s))`);
-    receiver = startReceiver(config, notify, {
-      statePath: process.env.BOT_STATE ?? "data/state.sqlite",
-      startedAt,
-      keyring,
-      post: embedPoster(
-        c,
-        createWebhookDirectory((channelId) => discordChannelHooks(c, channelId), (channelId) =>
-          void notify(`Cannot use a webhook in <#${channelId}> (grant the bot Manage Webhooks). Posting as the bot, so notifications will not show the sender's name.`),
-        ),
-      ),
-    });
   });
 
   let stopping = false;
   async function shutdown(code: number): Promise<void> {
     if (stopping) return;
     stopping = true;
-    await receiver?.stop().catch((e) => log.error(`受信の停止に失敗: ${String(e)}`));
-    if (client.isReady() && code === 0) await notify("Stopping");
+    log.info("Bot を停止します");
+    if (controller) {
+      await Promise.race([
+        controller.shutdown().catch((e) => log.error(`コントローラの停止に失敗: ${safeErrorSummary(e)}`)),
+        new Promise<void>((r) => setTimeout(r, SHUTDOWN_DRAIN_TIMEOUT_MS)),
+      ]);
+    }
+    try {
+      store.close();
+    } catch (e) {
+      log.warn(`状態ストアのクローズに失敗: ${safeErrorSummary(e)}`);
+    }
+    lock?.release();
     await client.destroy();
     process.exit(code);
   }
   process.on("SIGINT", () => void shutdown(0));
   process.on("SIGTERM", () => void shutdown(0));
 
+  client.once(Events.ClientReady, async (c) => {
+    log.info(`Discord に接続: ${c.user.tag}`);
+
+    const notify = createDmNotifier({
+      activeDmChannelId: () => controller?.activeDmChannelId() ?? null,
+      sendDm: (channelId, text) =>
+        sendNormalDm(c, channelId, text, { isAllowed: () => controller?.activeDmChannelId() === channelId }),
+      onDmBlocked: (code) => {
+        controller?.triggerDmBlocked(code);
+      },
+    });
+
+    controller = createDmController({
+      config,
+      botId: c.user.id,
+      store,
+      verifyOwnerDm: (dmChannelId, ownerUserId) => verifyOwnerDm(c, dmChannelId, ownerUserId),
+      verifySetlogAccount: () => verifySetlogAccount(config),
+      sendNormalDm: (dmChannelId, content, opts) => sendNormalDm(c, dmChannelId, content, opts),
+      replyToDmMessage: (dmChannelId, messageId, content, opts) =>
+        replyToDmMessage(c, dmChannelId, messageId, content, opts),
+      pauseMarkerPath: statePath !== ":memory:" ? `${statePath}.paused` : undefined,
+      onFatalDbError: () => {
+        void shutdown(1);
+      },
+      createReceiver: ({ binding, isActive, onDmBlocked, onFatalDbError, onRecovered, startedAt }) =>
+        startReceiver(config, notify, {
+          store,
+          binding: {
+            bindingId: binding.bindingId,
+            dmChannelId: binding.dmChannelId,
+            ownerUserId: binding.ownerUserId,
+          },
+          isActive,
+          onDmBlocked,
+          onFatalDbError,
+          onRecovered,
+          startedAt,
+          keyring,
+          post: embedPoster(c, binding.dmChannelId, isActive),
+          migrationSince,
+          legacyOwnerAccountId,
+        }),
+    });
+
+    try {
+      await controller.startup();
+    } catch (e) {
+      log.error(`起動時の状態復元・検証に失敗（安全のため停止）: ${safeErrorSummary(e)}`);
+      await shutdown(1);
+    }
+  });
+
   await client.login(config.discordToken);
 }
 
 main().catch((e) => {
-  // ConfigError・KeyringError は値を含まない。それ以外もメッセージだけを出す
-  log.error(e instanceof Error ? e.message : String(e));
+  log.error(e instanceof ConfigError ? e.message : safeErrorSummary(e));
   process.exit(1);
 });

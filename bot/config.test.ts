@@ -1,19 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { ConfigError, configuredChannels, loadConfig } from "./config";
+import { ConfigError, loadConfig } from "./config";
 
 const file = {
-  guildId: "100000000000000001",
   ownerUserId: "100000000000000002",
-  statusChannelId: "100000000000000003",
   groups: [
     {
-      name: "友達",
+      name: "いつものメンバー",
       conversationId: "conv-1",
-      clipsChannelId: "100000000000000004",
-      chatChannelId: "100000000000000005",
     },
   ],
+  ignoredSenderIds: [],
 };
+
 const env = {
   DISCORD_TOKEN: "secret-token-value",
   SETLOG_TOKEN: "setlog-secret",
@@ -21,96 +19,102 @@ const env = {
   SETLOG_X_API_KEY: "api-key-secret",
 };
 
-describe("loadConfig", () => {
-  it("chatConversationId を省略すると conversationId と同じになる", () => {
+describe("loadConfig（DM専用設計 §3 / R4）", () => {
+  it("正常な 1 件設定を読み、chatConversationId 省略時は conversationId で補う", () => {
     const c = loadConfig(env, JSON.stringify(file));
-    expect(c.groups[0].chatConversationId).toBe("conv-1");
+    expect(c.ownerUserId).toBe("100000000000000002");
+    expect(c.groups).toHaveLength(1);
+    expect(c.group).toEqual({
+      name: "いつものメンバー",
+      conversationId: "conv-1",
+      chatConversationId: "conv-1",
+    });
+    expect(c.ignoredSenderIds).toEqual([]);
     expect(c.discordToken).toBe("secret-token-value");
   });
 
-  it("除外する人（ignoredSenderIds）は省略すると空、指定すればそれを使う", () => {
-    expect(loadConfig(env, JSON.stringify(file)).ignoredSenderIds).toEqual([]);
-    const f = { ...file, ignoredSenderIds: ["u-x", "u-y"] };
-    expect(loadConfig(env, JSON.stringify(f)).ignoredSenderIds).toEqual(["u-x", "u-y"]);
+  it("chatConversationId を明示すればそれを使う", () => {
+    const f = {
+      ...file,
+      groups: [{ name: "いつものメンバー", conversationId: "conv-clip", chatConversationId: "conv-chat" }],
+    };
+    const c = loadConfig(env, JSON.stringify(f));
+    expect(c.group.conversationId).toBe("conv-clip");
+    expect(c.group.chatConversationId).toBe("conv-chat");
+  });
+
+  it("ignoredSenderIds は省略すると空配列、指定すればそれを使う", () => {
+    const { ignoredSenderIds: _omit, ...withoutIgnored } = file;
+    expect(loadConfig(env, JSON.stringify(withoutIgnored)).ignoredSenderIds).toEqual([]);
+    expect(loadConfig(env, JSON.stringify({ ...file, ignoredSenderIds: ["u-x", "u-y"] })).ignoredSenderIds).toEqual([
+      "u-x",
+      "u-y",
+    ]);
     expect(() => loadConfig(env, JSON.stringify({ ...file, ignoredSenderIds: [""] }))).toThrow(/ignoredSenderIds/);
   });
 
-  it("chatConversationId を指定すればそれを使う", () => {
-    const f = { ...file, groups: [{ ...file.groups[0], chatConversationId: "conv-chat" }] };
-    expect(loadConfig(env, JSON.stringify(f)).groups[0].chatConversationId).toBe("conv-chat");
+  it("旧設定キー（mode・guildId・statusChannelId・clipsChannelId・chatChannelId・dmChannelId）はルートでも移行案内付きで拒否する", () => {
+    for (const key of ["mode", "guildId", "statusChannelId", "clipsChannelId", "chatChannelId", "dmChannelId"] as const) {
+      const bad = { ...file, [key]: "100000000000000099" };
+      try {
+        loadConfig(env, JSON.stringify(bad));
+        expect.unreachable();
+      } catch (e) {
+        expect(e).toBeInstanceOf(ConfigError);
+        expect(String(e)).toContain(key);
+        expect(String(e)).toMatch(/DM専用|DMチャンネルID/);
+        expect(String(e)).not.toContain("100000000000000099");
+        expect(String(e)).not.toContain("secret-token-value");
+      }
+    }
   });
 
-  it("トークンが無ければ項目名だけを出して失敗する", () => {
-    expect(() => loadConfig({}, JSON.stringify(file))).toThrow(/DISCORD_TOKEN/);
-  });
-
-  it("setlog の環境変数を読み、欠けていれば項目名を出して失敗する", () => {
-    expect(loadConfig(env, JSON.stringify(file)).setlog).toEqual({
-      token: "setlog-secret",
-      userId: "u-me",
-      apiKey: "api-key-secret",
-    });
-    const { SETLOG_TOKEN: _drop, ...rest } = env;
-    expect(() => loadConfig(rest, JSON.stringify(file))).toThrow(/SETLOG_TOKEN/);
-  });
-
-  it("エラーメッセージにトークンの値を含めない", () => {
-    const bad = { ...file, guildId: "not-a-snowflake" };
+  it("groups 入れ子だけの旧キーも拒否し、旧キーと未知キーの混在はまとめて報告する", () => {
+    const bad = {
+      ...file,
+      guildId: "100000000000000099",
+      unknownRoot: "secret-val",
+      groups: [{ ...file.groups[0], clipsChannelId: "100000000000000088", unknownGroup: "secret-val2" }],
+    };
     try {
       loadConfig(env, JSON.stringify(bad));
       expect.unreachable();
     } catch (e) {
-      expect(e).toBeInstanceOf(ConfigError);
-      expect(String(e)).toMatch(/guildId/);
-      expect(String(e)).not.toMatch(/secret-token-value/);
+      const s = String(e);
+      expect(s).toContain("guildId");
+      expect(s).toContain("groups.0.clipsChannelId");
+      expect(s).toContain("unknownRoot");
+      expect(s).toContain("groups.0.unknownGroup");
+      expect(s).not.toContain("secret-val");
+      expect(s).not.toContain("100000000000000088");
     }
   });
 
-  it("JSON でなければ失敗する", () => {
-    expect(() => loadConfig(env, "{")).toThrow(ConfigError);
-  });
-
-  it("グループが空なら失敗する", () => {
+  it("groups が 0 件・複数件・非配列・null、chatConversationId が空白/null の場合は拒否する", () => {
     expect(() => loadConfig(env, JSON.stringify({ ...file, groups: [] }))).toThrow(/groups/);
+    expect(() =>
+      loadConfig(env, JSON.stringify({ ...file, groups: [file.groups[0], { name: "別", conversationId: "conv-2" }] })),
+    ).toThrow(/groups/);
+    expect(() => loadConfig(env, JSON.stringify({ ...file, groups: "not-array" }))).toThrow(/groups/);
+    expect(() => loadConfig(env, JSON.stringify({ ...file, groups: [null] }))).toThrow(/groups/);
+    expect(() =>
+      loadConfig(env, JSON.stringify({ ...file, groups: [{ ...file.groups[0], chatConversationId: "   " }] })),
+    ).toThrow(/chatConversationId/);
+    expect(() =>
+      loadConfig(env, JSON.stringify({ ...file, groups: [{ ...file.groups[0], chatConversationId: null }] })),
+    ).toThrow(/chatConversationId/);
   });
 
-  it("同じチャンネルを複数の用途に使うと失敗する", () => {
-    const f = { ...file, groups: [{ ...file.groups[0], chatChannelId: file.statusChannelId }] };
-    expect(() => loadConfig(env, JSON.stringify(f))).toThrow(/100000000000000003/);
-  });
-
-  it("同じグループならクリップとチャットを同じチャンネルにできる", () => {
-    const f = { ...file, groups: [{ ...file.groups[0], chatChannelId: file.groups[0].clipsChannelId }] };
-    expect(loadConfig(env, JSON.stringify(f)).groups[0].chatChannelId).toBe("100000000000000004");
-  });
-
-  it("別のグループと同じチャンネルを使うと失敗する", () => {
-    const other = {
-      name: "別",
-      conversationId: "conv-2",
-      clipsChannelId: "100000000000000006",
-      chatChannelId: file.groups[0].clipsChannelId,
-    };
-    const f = { ...file, groups: [file.groups[0], other] };
-    expect(() => loadConfig(env, JSON.stringify(f))).toThrow(/100000000000000004/);
-  });
-});
-
-describe("configuredChannels", () => {
-  it("status とグループごとの 2 チャンネルを並べる", () => {
-    const c = loadConfig(env, JSON.stringify(file));
-    expect(configuredChannels(c).map((x) => x.id)).toEqual([
-      "100000000000000003",
-      "100000000000000004",
-      "100000000000000005",
-    ]);
-  });
-
-  it("クリップとチャットが同じチャンネルなら 1 つにまとめる", () => {
-    const f = { ...file, groups: [{ ...file.groups[0], chatChannelId: file.groups[0].clipsChannelId }] };
-    expect(configuredChannels(loadConfig(env, JSON.stringify(f)))).toEqual([
-      { id: "100000000000000003", purpose: "bot-status" },
-      { id: "100000000000000004", purpose: "友達 clips and chat" },
-    ]);
+  it("ownerUserId の型・形式不正や空白のみの環境変数で失敗し、トークン値を出さない", () => {
+    try {
+      loadConfig(env, JSON.stringify({ ...file, ownerUserId: 12345678901234567 }));
+      expect.unreachable();
+    } catch (e) {
+      expect(e).toBeInstanceOf(ConfigError);
+      expect(String(e)).toMatch(/ownerUserId/);
+      expect(String(e)).not.toMatch(/secret-token-value/);
+    }
+    expect(() => loadConfig({ ...env, SETLOG_USER_ID: "   " }, JSON.stringify(file))).toThrow(/SETLOG_USER_ID/);
+    expect(() => loadConfig(env, "{")).toThrow(ConfigError);
   });
 });

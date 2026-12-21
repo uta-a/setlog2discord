@@ -14,7 +14,7 @@
  */
 import WebSocket from "ws";
 import { CLOSE_ACCOUNT_LOCKED, SETLOG_WS_URL } from "../lib/setlog/realtime";
-import { log } from "./log";
+import { log, safeErrorSummary } from "./log";
 
 export type FatalReason = "auth" | "locked";
 
@@ -197,7 +197,7 @@ export function startSetlogSocket(opts: SocketOptions, h: SocketHandlers): Setlo
     });
 
     socket.on("error", (e) => {
-      log.warn(`setlog WebSocket：エラー ${e.message}`);
+      log.warn(`setlog WebSocket：エラー ${safeErrorSummary(e)}`);
       onDown("error");
     });
   }
