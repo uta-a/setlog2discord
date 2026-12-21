@@ -2,9 +2,9 @@
 # ユーザー単位の systemd（systemctl --user）で動かしている前提（docs/deploy.md）。
 set -euo pipefail
 
-SERVICE=setlog-bot
+SERVICE=setlog2discord-dm
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-UNIT_SRC="$APP_DIR/deploy/setlog-bot.user.service"
+UNIT_SRC="$APP_DIR/deploy/$SERVICE.user.service"
 UNIT_DIR="$HOME/.config/systemd/user"
 UNIT_DST="$UNIT_DIR/$SERVICE.service"
 
