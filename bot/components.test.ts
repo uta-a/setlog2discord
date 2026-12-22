@@ -1,10 +1,11 @@
-import { ComponentType, SeparatorSpacingSize, type APIContainerComponent } from "discord.js";
+import { ComponentType, MessageFlags, SeparatorSpacingSize, type APIContainerComponent } from "discord.js";
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_ACCENT_COLOR,
   THUMBNAIL_SIZE_SMALL,
   applyReactionsToContainer,
-  buildPostContainer,
+  applyReactionsToEmbed,
+  buildPostMessage,
   buildStandaloneReactionContainer,
   formatReactionLine,
   normalizeAttachmentUrl,
@@ -26,98 +27,85 @@ describe("bot/components（Components V2 カード・リアクション表示）
     );
   });
 
-  it("buildPostContainer はアバター無し時に TextDisplay で、アバター有り時に Section + Small Thumbnail で組み立てる", () => {
-    const textCard = buildPostContainer({
-      authorId: "u-1",
-      authorName: "はる",
-      groupName: "いつものメンバー",
+  const sender = {
+    authorId: "u-1",
+    authorName: "はる",
+    groupName: "いつものメンバー",
+    timestamp: Date.parse("2026-01-01T15:05:59.999Z"),
+  };
+  const avatar = { name: "avatar.png", data: Buffer.from("img") };
+
+  it("テキストは Embed の投稿者名の左にアイコンを付け、日本時間を表示する", () => {
+    const message = buildPostMessage({ ...sender, avatar, description: "駅前に着いたよ", color: 0x65ea7b });
+    expect(message.flags).toBeUndefined();
+    expect(message.components).toBeUndefined();
+    expect(message.files).toEqual([{ name: "avatar.png", attachment: avatar.data }]);
+    const embed = message.embeds![0].toJSON();
+    expect(embed).toMatchObject({
+      author: { name: "はる・いつものメンバー・00:05", icon_url: "attachment://avatar.png" },
       description: "駅前に着いたよ",
       color: 0x65ea7b,
-      timestamp: 1_766_337_000_000,
     });
+    const updated = applyReactionsToEmbed(embed, [{ emoji: "❤️", names: ["自分"] }]).toJSON();
+    expect(updated.author).toEqual(embed.author);
+    expect(updated.fields?.[0].value).toBe("❤️ **自分**");
+  });
 
-    expect(textCard.type).toBe(ComponentType.Container);
-    expect(textCard.accent_color).toBe(0x65ea7b);
-    expect(textCard.components).toHaveLength(2);
-    expect(textCard.components[0]).toEqual({
-      type: ComponentType.TextDisplay,
-      content: "**はる**  ·  いつものメンバー  ·  <t:1766337000:t>",
-    });
-    expect(textCard.components[1]).toEqual({
-      type: ComponentType.TextDisplay,
-      content: "駅前に着いたよ",
-    });
+  it("アイコン無し・長いグループ名でも時刻が残り、添付は不要", () => {
+    const message = buildPostMessage({ ...sender, groupName: "組".repeat(300), description: "本文" });
+    expect(message.files).toEqual([]);
+    const author = message.embeds![0].toJSON().author!;
+    expect(author.icon_url).toBeUndefined();
+    expect(author.name).toBe(`はる・${"組".repeat(247)}・00:05`);
+  });
 
-    const textWithAvatar = buildPostContainer({
-      authorId: "u-1",
-      authorName: "はる",
-      groupName: "いつものメンバー",
-      description: "駅前に着いたよ",
-      color: 0x65ea7b,
-      avatar: { name: "avatar.jpg", data: Buffer.from("img") },
-      timestamp: 1_766_337_000_000,
+  it("動画は Medium のアイコン、グループ名の横に setlog の時刻、下にキャプションと動画を表示する", () => {
+    const video = { name: "clip.mp4", data: Buffer.from("x") };
+    const message = buildPostMessage({
+      ...sender, layout: "clip", isVideo: true, legacyReply: true, caption: "夕焼け", avatar, video,
     });
-    expect(textWithAvatar.components).toEqual([
-      {
-        type: ComponentType.Section,
-        components: [
-          { type: ComponentType.TextDisplay, content: "**はる**  ·  いつものメンバー  ·  <t:1766337000:t>" },
-          { type: ComponentType.TextDisplay, content: "駅前に着いたよ" },
-        ],
-        accessory: {
-          type: ComponentType.Thumbnail,
-          media: { url: "attachment://avatar.jpg" },
-          size: THUMBNAIL_SIZE_SMALL,
-        },
-      },
-    ]);
-
-    const clipCard = buildPostContainer({
-      layout: "clip",
-      authorId: "u-1",
-      authorName: "はる",
-      groupName: "いつものメンバー",
-      caption: "夕焼け",
-      video: { name: "clip.mp4", data: Buffer.from("x") },
-    });
-    expect(clipCard.type).toBe(ComponentType.Container);
-    expect(clipCard.accent_color).toBe(userAccentColor("u-1"));
-    expect(USER_ACCENT_PALETTE).toContain(clipCard.accent_color);
-    expect(clipCard.accent_color).not.toBe(DEFAULT_ACCENT_COLOR);
-    expect(clipCard.components.map((c) => c.type)).toEqual([
-      ComponentType.TextDisplay,
-      ComponentType.TextDisplay,
-      ComponentType.MediaGallery,
-    ]);
-
-    const clipWithAvatar = buildPostContainer({
-      layout: "clip",
-      authorId: "u-1",
-      authorName: "はる",
-      groupName: "いつものメンバー",
-      legacyReply: true,
-      caption: "夕焼け",
-      avatar: { name: "avatar.png", data: Buffer.from("img") },
-      video: { name: "clip.mp4", data: Buffer.from("x") },
-    });
+    expect(message.flags).toBe(MessageFlags.IsComponentsV2);
+    expect(message.embeds).toBeUndefined();
+    expect(message.files.map((f) => f.name)).toEqual(["avatar.png", "clip.mp4"]);
+    const clipWithAvatar = message.components![0];
+    expect(clipWithAvatar.accent_color).toBe(userAccentColor("u-1"));
+    expect(USER_ACCENT_PALETTE).toContain(clipWithAvatar.accent_color);
+    expect(clipWithAvatar.accent_color).not.toBe(DEFAULT_ACCENT_COLOR);
     expect(clipWithAvatar.components).toEqual([
       {
         type: ComponentType.Section,
         components: [
-          { type: ComponentType.TextDisplay, content: "**はる**  ·  いつものメンバー" },
+          { type: ComponentType.TextDisplay, content: "**はる**・いつものメンバー・<t:1767279959:t>" },
           { type: ComponentType.TextDisplay, content: "-# 切り替え前の投稿への返信" },
           { type: ComponentType.TextDisplay, content: "### 夕焼け" },
         ],
         accessory: {
           type: ComponentType.Thumbnail,
           media: { url: "attachment://avatar.png" },
-          size: THUMBNAIL_SIZE_SMALL,
+          size: 3,
         },
       },
       {
         type: ComponentType.MediaGallery,
         items: [{ media: { url: "attachment://clip.mp4" } }],
       },
+    ]);
+  });
+
+  it("写真は Small のまま、アイコン無しの音声でもグループの隣に時刻を表示する", () => {
+    const photo = buildPostMessage({
+      ...sender, layout: "clip", isVideo: false, avatar, video: { name: "photo.jpg", data: Buffer.from("photo") },
+    });
+    expect(photo.components![0].components[0]).toMatchObject({
+      accessory: { size: 4 },
+      components: [{ content: "**はる**・いつものメンバー・<t:1767279959:t>" }],
+    });
+    const audio = buildPostMessage({
+      ...sender, layout: "clip", isVideo: false, asFile: true, video: { name: "voice.mp3", data: Buffer.from("audio") },
+    });
+    expect(audio.components![0].components).toEqual([
+      { type: ComponentType.TextDisplay, content: "**はる**・いつものメンバー・<t:1767279959:t>" },
+      { type: ComponentType.File, file: { url: "attachment://voice.mp3" } },
     ]);
   });
 

@@ -1,7 +1,7 @@
 /**
  * クリップとテキストの DM 投稿で共通の部品：投稿内容の型、送信者名の解決、nonce、失敗の扱い。
  *
- * - 本人 DM への Bot 投稿に統一（送信者アイコンはアバター画像を取得して Components V2 の Thumbnail に添付する）
+ * - 本人 DM への Bot 投稿に統一（送信者アイコンは画像を取得して添付する）
  * - DmBlockedError（50007 / 50278）は記録せず休止へ遷移する
  */
 import { createHash } from "node:crypto";
@@ -28,45 +28,36 @@ export class DmBlockedError extends Error {
 
 export type FileData = { name: string; data: Buffer };
 
-/**
- * クリップ・写真・音声の投稿：カード（Components V2 のコンテナ）の中に、送信者名・グループ名とメディアを並べる。
- */
-export type ClipCardPost = {
-  layout: "clip";
+type PostBase = {
   authorId: string;
   authorName: string;
   groupName: string;
-  /** 動画のタイトル（setlog のキャプション）。名前と動画の間に出す。 */
-  caption?: string;
+  /** setlog の元メッセージの時刻（エポック ms）。 */
+  timestamp: number;
   color?: number;
-  /** 送信者のアイコン画像（取得できた場合のみ Components V2 の Thumbnail で表示）。 */
   avatar?: FileData;
+  /** 同じ DM・現在の接続・同一会話に紐づく返信先の Discord メッセージ ID。 */
+  replyTo?: string;
+};
+
+/** クリップ・写真・音声は Components V2 のカードで投稿する。 */
+export type ClipCardPost = PostBase & {
+  layout: "clip";
+  isVideo: boolean;
+  caption?: string;
   /** 本体（動画・写真・音声）。 */
   video: FileData;
   /** 音声や変換不能な HEIC など、MediaGallery に入らないものはファイルの部品で出す。 */
   asFile?: boolean;
-  /** 同じ DM・現在の接続・同一会話に紐づく返信先の Discord メッセージ ID。 */
-  replyTo?: string;
   /** 旧サーバー等の切り替え前の投稿への返信である場合に true。 */
   legacyReply?: boolean;
 };
 
 /** embed 1 つの投稿（テキスト用）。 */
-export type CardPost = {
+export type CardPost = PostBase & {
   layout?: "card";
-  authorId: string;
-  authorName: string;
   /** embed の本文（Markdown エスケープ済み・UTF-16 4096 単位以内）。 */
   description: string;
-  groupName: string;
-  color?: number;
-  /** 送信者のアイコン画像（取得できた場合のみ Components V2 の Thumbnail で表示）。 */
-  avatar?: FileData;
-  /** embed のタイムスタンプ（ms）。 */
-  timestamp?: number;
-  video?: FileData;
-  /** 同じ DM・現在の接続・同一会話に紐づく返信先の Discord メッセージ ID。 */
-  replyTo?: string;
 };
 
 /** 投稿 1 件。Discord の組み立ては main.ts が行う。 */

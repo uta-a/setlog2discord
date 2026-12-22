@@ -186,6 +186,8 @@ export function createClipHandler(deps: ClipDeps): ClipHandler {
       const discordMessageId = await deps.post(
         {
           layout: "clip",
+          isVideo: m.kind === "clip",
+          timestamp: clip.timestamp,
           authorId: clip.senderId,
           authorName: author.name,
           groupName: m.group.name,

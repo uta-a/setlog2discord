@@ -27,8 +27,8 @@ import { downloadAttachment } from "./attachments";
 import { RECONNECT_COMMAND, START_COMMAND } from "./commands";
 import {
   applyReactionsToContainer,
-  applyReactionsToLegacyEmbed,
-  buildPostContainer,
+  applyReactionsToEmbed,
+  buildPostMessage,
   buildStandaloneReactionContainer,
 } from "./components";
 import { ConfigError, loadConfig, type BotConfig } from "./config";
@@ -144,7 +144,7 @@ async function verifySetlogAccount(config: BotConfig): Promise<VerifySetlogAccou
   }
 }
 
-/** 本人 DM へ Bot 名義でテキスト・クリップ・写真・音声をすべて Components V2 カードとして投稿する。 */
+/** 本人 DM へ Bot 名義でテキスト・クリップ・写真・音声を投稿する。 */
 function embedPoster(client: Client, dmChannelId: string, isActive: () => boolean): PostEmbed {
   return async (post, nonce, callOpts) => {
     const stillActive = () => isActive() && (callOpts?.isActive ? callOpts.isActive() : true);
@@ -154,19 +154,11 @@ function embedPoster(client: Client, dmChannelId: string, isActive: () => boolea
     if (!ch || ch.type !== ChannelType.DM || !ch.isSendable()) {
       throw new Error("投稿先の DM チャンネルに送信できない");
     }
-    const card = buildPostContainer(post);
-    const files = [
-      ...(post.avatar ? [{ attachment: post.avatar.data, name: post.avatar.name }] : []),
-      ...(post.video ? [{ attachment: post.video.data, name: post.video.name }] : []),
-    ];
-
     try {
       return (
         await ch.send({
+          ...buildPostMessage(post),
           allowedMentions: { parse: [], repliedUser: false },
-          components: [card],
-          files,
-          flags: MessageFlags.IsComponentsV2,
           nonce,
           enforceNonce: true,
           reply: post.replyTo ? { messageReference: post.replyTo, failIfNotExists: false } : undefined,
@@ -182,9 +174,9 @@ function embedPoster(client: Client, dmChannelId: string, isActive: () => boolea
 }
 
 /**
- * setlog のリアクション（誰がどの絵文字を付けたか）を Components V2 でスタイリッシュに反映する。
+ * setlog のリアクション（誰がどの絵文字を付けたか）を反映する。
  * - Bot 自身の Components V2 投稿：既存メッセージの Container 末尾をインプレース編集
- * - Bot 自身の旧 Embed 投稿：Embed のリアクション欄をフォールバック編集
+ * - Bot 自身の Embed 投稿：Embed のリアクション欄を編集
  * - 本人自身の DM 発言（編集不可）：1 件のコンパクトな Components V2 カードを返信し、以降は同じカードを編集（全解除時は削除）
  */
 function dmReactionUpdater(
@@ -225,7 +217,7 @@ function dmReactionUpdater(
           return;
         }
         if (msg.embeds.length > 0) {
-          const updatedEmbed = applyReactionsToLegacyEmbed(msg.embeds[0], reactions);
+          const updatedEmbed = applyReactionsToEmbed(msg.embeds[0].toJSON(), reactions);
           await msg.edit({
             embeds: [updatedEmbed],
             allowedMentions: { parse: [], repliedUser: false },

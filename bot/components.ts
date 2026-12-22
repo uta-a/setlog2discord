@@ -1,8 +1,7 @@
 /**
- * Discord Components V2 のカード生成・インプレース編集（リアクション表示）。
+ * Discord DM のカード生成・インプレース編集（リアクション表示）。
  *
- * - 友達の投稿（テキスト・クリップ・写真・音声）をすべて統一された Components V2 カード（Container）で表示する
- * - 送信者アイコンを取得できた場合は、Container 先頭の Section に Thumbnail（Small サイズ）として表示する
+ * - テキストは Embed の投稿者欄に左アイコン、メディアは Components V2 の Section に Thumbnail を表示する
  * - setlog からのリアクション追加・解除時は、既存メッセージの Container 末尾に
  *   Separator + スタイリッシュなリアクション行（例: `-# 😂 **はる・たろう**  ·  ❤️ **自分**`）を
  *   インプレース編集で反映・更新・削除する
@@ -13,20 +12,25 @@ import {
   ComponentType,
   ContainerBuilder,
   EmbedBuilder,
+  MessageFlags,
   SeparatorSpacingSize,
   escapeMarkdown,
   type APIComponentInContainer,
   type APIContainerComponent,
+  type APIEmbed,
   type APITextDisplayComponent,
   type APIThumbnailComponent,
-  type Embed,
 } from "discord.js";
 import { userAccentColor } from "./members";
 import { truncateUtf16, type EmbedPost } from "./posting";
 
 export const DEFAULT_ACCENT_COLOR = 0x8a8f98;
-/** Discord Components V2 Thumbnail のサイズ指定（4 = Small）。 */
+const THUMBNAIL_SIZE_MEDIUM = 3;
 export const THUMBNAIL_SIZE_SMALL = 4;
+// Embed の投稿者名では Discord の <t:…> が展開されない。
+const textTime = new Intl.DateTimeFormat("ja-JP", {
+  timeZone: "Asia/Tokyo", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+});
 const REACTION_LINE_MAX_UTF16 = 3800;
 
 /** discord-api-types の更新前でも Thumbnail.size を型安全に扱うための補助型。 */
@@ -63,37 +67,44 @@ export function formatReactionLine(groups: readonly ReactionDisplayGroup[]): str
   return truncateUtf16(`-# ${chunks.join("  ·  ")}`, REACTION_LINE_MAX_UTF16);
 }
 
-/** 友達の新着投稿（テキスト・クリップ・写真・音声）を Components V2 の Container として組み立てる。 */
-export function buildPostContainer(post: EmbedPost): APIContainerComponent {
-  const headerBase = `**${escText(post.authorName)}**  ·  ${escText(post.groupName)}`;
-  const texts: APITextDisplayComponent[] = [];
+/** Embed と Components V2 は同じメッセージで併用できないため、添付とフラグもここで決める。 */
+export function buildPostMessage(post: EmbedPost) {
+  const color = post.color ?? (post.authorId ? userAccentColor(post.authorId) : DEFAULT_ACCENT_COLOR);
+  const files = post.avatar ? [{ attachment: post.avatar.data, name: post.avatar.name }] : [];
+  const icon = post.avatar && `attachment://${post.avatar.name}`;
 
-  if (post.layout === "clip") {
-    texts.push({ type: ComponentType.TextDisplay, content: headerBase });
-    if (post.legacyReply) {
-      texts.push({ type: ComponentType.TextDisplay, content: "-# 切り替え前の投稿への返信" });
-    }
-    if (post.caption) {
-      const title = post.caption
-        .split("\n")
-        .map((line) => `### ${escText(line)}`)
-        .join("\n");
-      texts.push({ type: ComponentType.TextDisplay, content: title });
-    }
-  } else {
-    const timeTag = post.timestamp !== undefined ? `  ·  <t:${Math.floor(post.timestamp / 1000)}:t>` : "";
-    texts.push(
-      { type: ComponentType.TextDisplay, content: `${headerBase}${timeTag}` },
-      { type: ComponentType.TextDisplay, content: truncateUtf16(post.description, 4000) },
-    );
+  if (post.layout !== "clip") {
+    const time = textTime.format(post.timestamp);
+    // 投稿者名の上限 256 文字でも末尾の時刻を残す。
+    const group = truncateUtf16(post.groupName, 256 - post.authorName.length - time.length - 2);
+    const embed = new EmbedBuilder()
+      .setColor(color)
+      .setAuthor({ name: `${post.authorName}・${group}・${time}`, iconURL: icon })
+      .setDescription(post.description);
+    return { embeds: [embed], files };
+  }
+
+  const texts: APITextDisplayComponent[] = [{
+    type: ComponentType.TextDisplay,
+    content: `**${escText(post.authorName)}**・${escText(post.groupName)}・<t:${Math.floor(post.timestamp / 1000)}:t>`,
+  }];
+  if (post.legacyReply) {
+    texts.push({ type: ComponentType.TextDisplay, content: "-# 切り替え前の投稿への返信" });
+  }
+  if (post.caption) {
+    const title = post.caption
+      .split("\n")
+      .map((line) => `### ${escText(line)}`)
+      .join("\n");
+    texts.push({ type: ComponentType.TextDisplay, content: title });
   }
 
   const components: APIComponentInContainer[] = [];
-  if (post.avatar) {
+  if (icon) {
     const thumbnail: ThumbnailWithSize = {
       type: ComponentType.Thumbnail,
-      media: { url: `attachment://${post.avatar.name}` },
-      size: THUMBNAIL_SIZE_SMALL,
+      media: { url: icon },
+      size: post.isVideo ? THUMBNAIL_SIZE_MEDIUM : THUMBNAIL_SIZE_SMALL,
     };
     components.push({
       type: ComponentType.Section,
@@ -104,27 +115,14 @@ export function buildPostContainer(post: EmbedPost): APIContainerComponent {
     components.push(...texts);
   }
 
-  if (post.layout === "clip") {
-    if (post.asFile) {
-      components.push({ type: ComponentType.File, file: { url: `attachment://${post.video.name}` } });
-    } else {
-      components.push({
-        type: ComponentType.MediaGallery,
-        items: [{ media: { url: `attachment://${post.video.name}` } }],
-      });
-    }
-  } else if (post.video) {
-    components.push({
-      type: ComponentType.MediaGallery,
-      items: [{ media: { url: `attachment://${post.video.name}` } }],
-    });
-  }
+  files.push({ attachment: post.video.data, name: post.video.name });
+  const media = { url: `attachment://${post.video.name}` };
+  components.push(post.asFile
+    ? { type: ComponentType.File, file: media }
+    : { type: ComponentType.MediaGallery, items: [{ media }] });
 
-  return {
-    type: ComponentType.Container,
-    accent_color: post.color ?? (post.authorId ? userAccentColor(post.authorId) : DEFAULT_ACCENT_COLOR),
-    components,
-  };
+  const card: APIContainerComponent = { type: ComponentType.Container, accent_color: color, components };
+  return { components: [card], files, flags: MessageFlags.IsComponentsV2 as const };
 }
 
 /**
@@ -278,15 +276,15 @@ export function buildStandaloneReactionContainer(
     .addTextDisplayComponents((t) => t.setContent(line));
 }
 
-const LEGACY_REACTION_FIELD_NAME = "リアクション";
+const REACTION_FIELD_NAME = "リアクション";
 
-/** 更新前に投稿された旧 Embed メッセージ向けのフォールバック編集。 */
-export function applyReactionsToLegacyEmbed(
-  embed: Embed,
+/** テキストと旧 Embed の投稿者欄・本文を残し、リアクション欄だけを更新する。 */
+export function applyReactionsToEmbed(
+  embed: APIEmbed,
   groups: readonly ReactionDisplayGroup[],
 ): EmbedBuilder {
   const builder = EmbedBuilder.from(embed);
-  const existing = (embed.fields ?? []).filter((f) => f.name !== LEGACY_REACTION_FIELD_NAME);
+  const existing = (embed.fields ?? []).filter((f) => f.name !== REACTION_FIELD_NAME);
   const chunks: string[] = [];
   for (const g of groups) {
     const emoji = g.emoji.trim();
@@ -296,7 +294,7 @@ export function applyReactionsToLegacyEmbed(
   }
   if (chunks.length > 0) {
     existing.push({
-      name: LEGACY_REACTION_FIELD_NAME,
+      name: REACTION_FIELD_NAME,
       value: truncateUtf16(chunks.join("  ·  "), 1024),
       inline: false,
     });

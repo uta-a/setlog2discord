@@ -74,14 +74,18 @@ describe("クリップのハンドラ（DM専用）", () => {
     expect(posts[0].video.name).toMatch(/\.mp3$/);
     expect(posts[0].video.data).toEqual(MP3);
     expect(posts[0].asFile).toBe(true);
+    expect(posts[0].isVideo).toBe(false);
+    expect(posts[0].timestamp).toBe(clip.timestamp);
     expect(posts[0].groupName).toBe("いつものメンバー");
   });
 
   it("送信者アバターが取得できたときは avatar 添付付きで投稿する", async () => {
-    const { run, posts } = setup({
+    const { run, posts, clip } = setup({
       avatar: async (path) => (path === "ap/a.heic" ? { data: JPEG, ext: "jpg" } : undefined),
     });
     await run();
+    expect(posts[0].isVideo).toBe(true);
+    expect(posts[0].timestamp).toBe(clip.timestamp);
     expect(posts[0].avatar).toEqual({ name: "avatar.jpg", data: JPEG });
   });
 
