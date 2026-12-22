@@ -1,13 +1,13 @@
 /**
  * クリップとテキストの DM 投稿で共通の部品：投稿内容の型、送信者名の解決、nonce、失敗の扱い。
  *
- * - 本人 DM への Bot 投稿に統一（Webhook・未使用アバター取得は行わない）
+ * - 本人 DM への Bot 投稿に統一（送信者アイコンはアバター画像を取得して Components V2 の Thumbnail に添付する）
  * - DmBlockedError（50007 / 50278）は記録せず休止へ遷移する
  */
 import { createHash } from "node:crypto";
 import type { HandlerResult } from "./ingest";
 import { log } from "./log";
-import type { Profile } from "./members";
+import type { AvatarImage, Profile } from "./members";
 import type { Notifier } from "./status";
 
 /** Discord に添付が大きすぎると断られた。 */
@@ -39,6 +39,8 @@ export type ClipCardPost = {
   /** 動画のタイトル（setlog のキャプション）。名前と動画の間に出す。 */
   caption?: string;
   color?: number;
+  /** 送信者のアイコン画像（取得できた場合のみ Components V2 の Thumbnail で表示）。 */
+  avatar?: FileData;
   /** 本体（動画・写真・音声）。 */
   video: FileData;
   /** 音声や変換不能な HEIC など、MediaGallery に入らないものはファイルの部品で出す。 */
@@ -58,6 +60,8 @@ export type CardPost = {
   description: string;
   groupName: string;
   color?: number;
+  /** 送信者のアイコン画像（取得できた場合のみ Components V2 の Thumbnail で表示）。 */
+  avatar?: FileData;
   /** embed のタイムスタンプ（ms）。 */
   timestamp?: number;
   video?: FileData;
@@ -85,6 +89,7 @@ export type PostEmbed = (
 
 export type AuthorDeps = {
   profile: (userId: string) => Promise<Profile | undefined>;
+  avatar?: (path: string) => Promise<AvatarImage | undefined>;
 };
 
 export const FALLBACK_NAME = "メンバー";
@@ -134,16 +139,18 @@ export function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | undefined
   });
 }
 
-/** 送信者の名前・色を引く。待ちすぎたら・失敗したら無しで返す。 */
+/** 送信者の名前・色・アイコン画像を引く。待ちすぎたら・失敗したら無しで返す。 */
 export async function resolveAuthor(
   deps: AuthorDeps,
   senderId: string,
   senderName: string | undefined,
   timeoutMs: number,
-): Promise<{ name: string; color?: number }> {
+): Promise<{ name: string; color?: number; avatar?: FileData }> {
   const profile = await withTimeout(deps.profile(senderId), timeoutMs);
   const name = displayName(profile?.name || senderName || "") || FALLBACK_NAME;
-  return { name, color: profile?.color };
+  const img = profile?.avatarPath && deps.avatar ? await withTimeout(deps.avatar(profile.avatarPath), timeoutMs) : undefined;
+  const avatar: FileData | undefined = img ? { name: `avatar.${img.ext}`, data: img.data } : undefined;
+  return { name, color: profile?.color, ...(avatar ? { avatar } : {}) };
 }
 
 export type Outcomes = {

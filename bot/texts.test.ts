@@ -31,7 +31,7 @@ function setup(text: string, over: Partial<TextDeps> = {}, msgOver: Record<strin
         : id === "old-server-msg" && convId === "conv-1"
           ? { status: "legacy" }
           : { status: "none" },
-    profile: async () => ({ name: "たろう", color: 0x123456 }),
+    profile: async () => ({ name: "たろう", avatarPath: "ap/t.heic", color: 0x123456 }),
     notify: async (t) => {
       notes.push(t);
     },
@@ -45,6 +45,15 @@ function setup(text: string, over: Partial<TextDeps> = {}, msgOver: Record<strin
 }
 
 describe("テキストのハンドラ（DM専用）", () => {
+  it("送信者アバターが取得できたときは avatar 添付付きで転送する", async () => {
+    const img = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+    const t = setup("アイコン付き", {
+      avatar: async (path) => (path === "ap/t.heic" ? { data: img, ext: "png" } : undefined),
+    });
+    await t.run();
+    expect(t.posts[0].avatar).toEqual({ name: "avatar.png", data: img });
+  });
+
   it("復号して DM へ embed で転送し、現在 DM 返信・切り替え前返信・別会話親の非リンクを正しく扱う（H-12）", async () => {
     const a = setup("いいね", {}, { parentId: "chat-parent" });
     await a.run();

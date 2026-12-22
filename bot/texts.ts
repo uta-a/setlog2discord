@@ -110,6 +110,7 @@ export function createTextHandler(deps: TextDeps): TextHandler {
           description,
           groupName: m.group.name,
           color: author.color,
+          ...(author.avatar ? { avatar: author.avatar } : {}),
           timestamp: msg.timestamp,
           replyTo,
         },

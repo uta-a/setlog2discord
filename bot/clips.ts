@@ -194,6 +194,7 @@ export function createClipHandler(deps: ClipDeps): ClipHandler {
           ...(replyTo ? { replyTo } : {}),
           ...(legacyReply ? { legacyReply } : {}),
           color: author.color,
+          ...(author.avatar ? { avatar: author.avatar } : {}),
           video: { name: fileName(clip.timestamp, id, body.mimeType), data: body.data },
         },
         clipNonce(id),

@@ -77,6 +77,14 @@ describe("クリップのハンドラ（DM専用）", () => {
     expect(posts[0].groupName).toBe("いつものメンバー");
   });
 
+  it("送信者アバターが取得できたときは avatar 添付付きで投稿する", async () => {
+    const { run, posts } = setup({
+      avatar: async (path) => (path === "ap/a.heic" ? { data: JPEG, ext: "jpg" } : undefined),
+    });
+    await run();
+    expect(posts[0].avatar).toEqual({ name: "avatar.jpg", data: JPEG });
+  });
+
   it("メディア返信の現在 DM 親と切り替え前（legacy）親を両方処理する（H-13）", async () => {
     const cur = setup({}, { parentId: "parent-current" });
     await cur.run();
