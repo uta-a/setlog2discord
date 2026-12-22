@@ -155,7 +155,10 @@ function embedPoster(client: Client, dmChannelId: string, isActive: () => boolea
       throw new Error("投稿先の DM チャンネルに送信できない");
     }
     const card = buildPostContainer(post);
-    const files = post.video ? [{ attachment: post.video.data, name: post.video.name }] : [];
+    const files = [
+      ...(post.avatar ? [{ attachment: post.avatar.data, name: post.avatar.name }] : []),
+      ...(post.video ? [{ attachment: post.video.data, name: post.video.name }] : []),
+    ];
 
     try {
       return (

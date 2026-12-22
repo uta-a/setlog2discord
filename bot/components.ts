@@ -2,6 +2,7 @@
  * Discord Components V2 のカード生成・インプレース編集（リアクション表示）。
  *
  * - 友達の投稿（テキスト・クリップ・写真・音声）をすべて統一された Components V2 カード（Container）で表示する
+ * - 送信者アイコンを取得できた場合は、Container 先頭の Section に Thumbnail（Small サイズ）として表示する
  * - setlog からのリアクション追加・解除時は、既存メッセージの Container 末尾に
  *   Separator + スタイリッシュなリアクション行（例: `-# 😂 **はる・たろう**  ·  ❤️ **自分**`）を
  *   インプレース編集で反映・更新・削除する
@@ -14,14 +15,22 @@ import {
   EmbedBuilder,
   SeparatorSpacingSize,
   escapeMarkdown,
-  type APIContainerComponent,
   type APIComponentInContainer,
+  type APIContainerComponent,
+  type APITextDisplayComponent,
+  type APIThumbnailComponent,
   type Embed,
 } from "discord.js";
+import { userAccentColor } from "./members";
 import { truncateUtf16, type EmbedPost } from "./posting";
 
 export const DEFAULT_ACCENT_COLOR = 0x8a8f98;
+/** Discord Components V2 Thumbnail のサイズ指定（4 = Small）。 */
+export const THUMBNAIL_SIZE_SMALL = 4;
 const REACTION_LINE_MAX_UTF16 = 3800;
+
+/** discord-api-types の更新前でも Thumbnail.size を型安全に扱うための補助型。 */
+type ThumbnailWithSize = APIThumbnailComponent & { size?: number };
 
 export type ReactionDisplayGroup = {
   emoji: string;
@@ -54,38 +63,68 @@ export function formatReactionLine(groups: readonly ReactionDisplayGroup[]): str
   return truncateUtf16(`-# ${chunks.join("  ·  ")}`, REACTION_LINE_MAX_UTF16);
 }
 
-/** 友達の新着投稿（テキスト・クリップ・写真・音声）を Components V2 の ContainerBuilder として組み立てる。 */
-export function buildPostContainer(post: EmbedPost): ContainerBuilder {
-  const card = new ContainerBuilder().setAccentColor(post.color ?? DEFAULT_ACCENT_COLOR);
+/** 友達の新着投稿（テキスト・クリップ・写真・音声）を Components V2 の Container として組み立てる。 */
+export function buildPostContainer(post: EmbedPost): APIContainerComponent {
   const headerBase = `**${escText(post.authorName)}**  ·  ${escText(post.groupName)}`;
+  const texts: APITextDisplayComponent[] = [];
 
   if (post.layout === "clip") {
-    card.addTextDisplayComponents((t) => t.setContent(headerBase));
+    texts.push({ type: ComponentType.TextDisplay, content: headerBase });
     if (post.legacyReply) {
-      card.addTextDisplayComponents((t) => t.setContent("-# 切り替え前の投稿への返信"));
+      texts.push({ type: ComponentType.TextDisplay, content: "-# 切り替え前の投稿への返信" });
     }
     if (post.caption) {
       const title = post.caption
         .split("\n")
         .map((line) => `### ${escText(line)}`)
         .join("\n");
-      card.addTextDisplayComponents((t) => t.setContent(title));
+      texts.push({ type: ComponentType.TextDisplay, content: title });
     }
-    if (post.asFile) {
-      card.addFileComponents((f) => f.setURL(`attachment://${post.video.name}`));
-    } else {
-      card.addMediaGalleryComponents((g) => g.addItems((i) => i.setURL(`attachment://${post.video.name}`)));
-    }
-    return card;
+  } else {
+    const timeTag = post.timestamp !== undefined ? `  ·  <t:${Math.floor(post.timestamp / 1000)}:t>` : "";
+    texts.push(
+      { type: ComponentType.TextDisplay, content: `${headerBase}${timeTag}` },
+      { type: ComponentType.TextDisplay, content: truncateUtf16(post.description, 4000) },
+    );
   }
 
-  const timeTag = post.timestamp !== undefined ? `  ·  <t:${Math.floor(post.timestamp / 1000)}:t>` : "";
-  card.addTextDisplayComponents((t) => t.setContent(`${headerBase}${timeTag}`));
-  card.addTextDisplayComponents((t) => t.setContent(truncateUtf16(post.description, 4000)));
-  if (post.video) {
-    card.addMediaGalleryComponents((g) => g.addItems((i) => i.setURL(`attachment://${post.video!.name}`)));
+  const components: APIComponentInContainer[] = [];
+  if (post.avatar) {
+    const thumbnail: ThumbnailWithSize = {
+      type: ComponentType.Thumbnail,
+      media: { url: `attachment://${post.avatar.name}` },
+      size: THUMBNAIL_SIZE_SMALL,
+    };
+    components.push({
+      type: ComponentType.Section,
+      components: texts,
+      accessory: thumbnail,
+    });
+  } else {
+    components.push(...texts);
   }
-  return card;
+
+  if (post.layout === "clip") {
+    if (post.asFile) {
+      components.push({ type: ComponentType.File, file: { url: `attachment://${post.video.name}` } });
+    } else {
+      components.push({
+        type: ComponentType.MediaGallery,
+        items: [{ media: { url: `attachment://${post.video.name}` } }],
+      });
+    }
+  } else if (post.video) {
+    components.push({
+      type: ComponentType.MediaGallery,
+      items: [{ media: { url: `attachment://${post.video.name}` } }],
+    });
+  }
+
+  return {
+    type: ComponentType.Container,
+    accent_color: post.color ?? (post.authorId ? userAccentColor(post.authorId) : DEFAULT_ACCENT_COLOR),
+    components,
+  };
 }
 
 /**
@@ -128,6 +167,33 @@ function sanitizeContainerChild(
   attachments: readonly AttachmentRef[],
 ): APIComponentInContainer | null {
   switch (comp.type) {
+    case ComponentType.Section: {
+      const children: APITextDisplayComponent[] = comp.components.map((c) => ({
+        type: ComponentType.TextDisplay,
+        content: c.content,
+      }));
+      const acc = comp.accessory;
+      if (acc.type === ComponentType.Thumbnail) {
+        const size = (acc as ThumbnailWithSize).size;
+        const thumbnail: ThumbnailWithSize = {
+          type: ComponentType.Thumbnail,
+          media: { url: normalizeAttachmentUrl(acc.media.url, attachments) },
+          ...(acc.description ? { description: acc.description } : {}),
+          ...(acc.spoiler ? { spoiler: true } : {}),
+          ...(typeof size === "number" ? { size } : {}),
+        };
+        return {
+          type: ComponentType.Section,
+          components: children,
+          accessory: thumbnail,
+        };
+      }
+      return {
+        type: ComponentType.Section,
+        components: children,
+        accessory: acc,
+      };
+    }
     case ComponentType.TextDisplay:
       return { type: ComponentType.TextDisplay, content: comp.content };
     case ComponentType.MediaGallery:

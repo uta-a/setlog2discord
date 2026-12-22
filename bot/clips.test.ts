@@ -6,7 +6,7 @@ import { keypair, makeEncryptedClip } from "../lib/setlog/test-helpers";
 import { clipNonce, createClipHandler, type ClipDeps } from "./clips";
 import type { GroupConfig } from "./config";
 import { createIngest } from "./ingest";
-import { createMemberDirectory, sniffImage } from "./members";
+import { USER_ACCENT_PALETTE, createMemberDirectory, sniffImage } from "./members";
 import { AttachmentTooLargeError, DmBlockedError, displayName, type ClipCardPost } from "./posting";
 import { openState } from "./state";
 
@@ -75,6 +75,14 @@ describe("クリップのハンドラ（DM専用）", () => {
     expect(posts[0].video.data).toEqual(MP3);
     expect(posts[0].asFile).toBe(true);
     expect(posts[0].groupName).toBe("いつものメンバー");
+  });
+
+  it("送信者アバターが取得できたときは avatar 添付付きで投稿する", async () => {
+    const { run, posts } = setup({
+      avatar: async (path) => (path === "ap/a.heic" ? { data: JPEG, ext: "jpg" } : undefined),
+    });
+    await run();
+    expect(posts[0].avatar).toEqual({ name: "avatar.jpg", data: JPEG });
   });
 
   it("メディア返信の現在 DM 親と切り替え前（legacy）親を両方処理する（H-13）", async () => {
@@ -168,5 +176,36 @@ describe("メンバーのプロフィールと表示名", () => {
     expect(await dir.profile("a")).toEqual({ name: "A", avatarPath: "ap/x.heic", color: 0x65ea7b });
     expect(displayName("# 見出し\n[公式](x)")).toBe("# 見出し [公式](x)");
     expect(sniffImage(JPEG)).toBe("jpg");
+  });
+
+  it("tintColor 未設定・重複ユーザーにもユーザーごとに異なる固有色を決定的に割り当てる", async () => {
+    const makeDir = () =>
+      createMemberDirectory(
+        async () => [
+          P("u-unique", "ユニーク", { tintColor: "#6565EAEA7B7BFFFF" }),
+          P("u-dup-1", "重複1", { tintColor: "#1111D5D5F3F3FFFF" }),
+          P("u-dup-2", "重複2", { tintColor: "#1111D5D5F3F3FFFF" }),
+          P("u-none-1", "無し1", { tintColor: null }),
+          P("u-none-2", "無し2", { tintColor: "" }),
+        ],
+        noImage,
+      );
+
+    const d1 = makeDir();
+    const d2 = makeDir();
+    const ids = ["u-unique", "u-dup-1", "u-dup-2", "u-none-1", "u-none-2"];
+    const c1 = await Promise.all(ids.map(async (id) => (await d1.profile(id))?.color));
+    const c2 = await Promise.all(ids.map(async (id) => (await d2.profile(id))?.color));
+
+    // 再起動後も同じメンバーなら同じ色になる
+    expect(c1).toEqual(c2);
+    // ユニークな tintColor はそのまま採用
+    expect(c1[0]).toBe(0x65ea7b);
+    // 全員に異なる色が割り当てられる
+    expect(new Set(c1).size).toBe(ids.length);
+    // フォールバック色はパレットから選ばれる
+    for (const color of c1.slice(1)) {
+      expect(USER_ACCENT_PALETTE).toContain(color);
+    }
   });
 });
