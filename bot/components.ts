@@ -21,6 +21,7 @@ import {
   type APIThumbnailComponent,
   type Embed,
 } from "discord.js";
+import { userAccentColor } from "./members";
 import { truncateUtf16, type EmbedPost } from "./posting";
 
 export const DEFAULT_ACCENT_COLOR = 0x8a8f98;
@@ -121,7 +122,7 @@ export function buildPostContainer(post: EmbedPost): APIContainerComponent {
 
   return {
     type: ComponentType.Container,
-    accent_color: post.color ?? DEFAULT_ACCENT_COLOR,
+    accent_color: post.color ?? (post.authorId ? userAccentColor(post.authorId) : DEFAULT_ACCENT_COLOR),
     components,
   };
 }

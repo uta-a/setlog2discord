@@ -1,6 +1,7 @@
 import { ComponentType, SeparatorSpacingSize, type APIContainerComponent } from "discord.js";
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_ACCENT_COLOR,
   THUMBNAIL_SIZE_SMALL,
   applyReactionsToContainer,
   buildPostContainer,
@@ -8,6 +9,7 @@ import {
   formatReactionLine,
   normalizeAttachmentUrl,
 } from "./components";
+import { USER_ACCENT_PALETTE, userAccentColor } from "./members";
 
 describe("bot/components（Components V2 カード・リアクション表示）", () => {
   it("formatReactionLine は絵文字ごとに付与者名を並べて Markdown エスケープする", () => {
@@ -79,6 +81,9 @@ describe("bot/components（Components V2 カード・リアクション表示）
       video: { name: "clip.mp4", data: Buffer.from("x") },
     });
     expect(clipCard.type).toBe(ComponentType.Container);
+    expect(clipCard.accent_color).toBe(userAccentColor("u-1"));
+    expect(USER_ACCENT_PALETTE).toContain(clipCard.accent_color);
+    expect(clipCard.accent_color).not.toBe(DEFAULT_ACCENT_COLOR);
     expect(clipCard.components.map((c) => c.type)).toEqual([
       ComponentType.TextDisplay,
       ComponentType.TextDisplay,

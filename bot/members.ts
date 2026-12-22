@@ -7,8 +7,41 @@
  *   Discord に URL を渡さず、取得した画像を添付ファイルとして Components V2 の Thumbnail に表示する。画像はパスごとにメモリに持つ
  * - 取得に失敗しても投げない（名前やアイコンが分からないだけで投稿を落とさない）
  */
+import { createHash } from "node:crypto";
 import { parseTintColor } from "../lib/setlog/media";
 import { log, safeErrorSummary } from "./log";
+
+/** Discord のダーク・ライト両テーマで識別しやすいユーザー別アクセントカラー（16色）。 */
+export const USER_ACCENT_PALETTE = [
+  0xe74c3c, // Coral Red
+  0xe67e22, // Orange
+  0xf1c40f, // Sunflower
+  0x2ecc71, // Emerald
+  0x1abc9c, // Turquoise
+  0x00bcd4, // Cyan
+  0x3498db, // Sky Blue
+  0x5865f2, // Blurple
+  0x9b59b6, // Amethyst
+  0xe91e63, // Magenta
+  0xff6b81, // Rose
+  0xa3cb38, // Lime
+  0xfd9644, // Apricot
+  0x45aaf2, // Azure
+  0xa55eea, // Violet
+  0x26de81, // Mint
+] as const;
+
+/** userId から決定的にパレット色を選ぶ。used を渡すと未使用の色を優先して衝突を避ける。 */
+export function userAccentColor(userId: string, used?: ReadonlySet<number>): number {
+  const start = createHash("sha256").update(userId).digest().readUInt32BE(0) % USER_ACCENT_PALETTE.length;
+  if (used && used.size < USER_ACCENT_PALETTE.length) {
+    for (let i = 0; i < USER_ACCENT_PALETTE.length; i++) {
+      const candidate = USER_ACCENT_PALETTE[(start + i) % USER_ACCENT_PALETTE.length];
+      if (!used.has(candidate)) return candidate;
+    }
+  }
+  return USER_ACCENT_PALETTE[start];
+}
 
 export type Participant = { userId: string; name: string; avatarUrl: string | null; tintColor?: string | null };
 
@@ -48,12 +81,37 @@ export function createMemberDirectory(
   function refresh(): Promise<void> {
     inflight ??= (async () => {
       try {
+        // 同一 userId が複数コレクションに出る場合は後のエントリで統合する
+        const byId = new Map<string, Participant>();
         for (const p of await fetchParticipants()) {
-          profiles.set(p.userId, {
-            name: p.name,
-            avatarPath: p.avatarUrl || undefined,
-            color: parseTintColor(p.tintColor),
-          });
+          byId.set(p.userId, p);
+        }
+        // 他ユーザーと重複していない tintColor だけを採用し、未設定・重複ユーザーには固有のパレット色を割り当てる
+        const tintCounts = new Map<number, number>();
+        const parsedTints = new Map<string, number>();
+        for (const [userId, p] of byId) {
+          const parsed = parseTintColor(p.tintColor);
+          if (parsed !== undefined) {
+            parsedTints.set(userId, parsed);
+            tintCounts.set(parsed, (tintCounts.get(parsed) ?? 0) + 1);
+          }
+        }
+        const usedColors = new Set<number>();
+        const needFallback: Participant[] = [];
+        for (const [userId, p] of byId) {
+          const tint = parsedTints.get(userId);
+          if (tint !== undefined && tintCounts.get(tint) === 1) {
+            usedColors.add(tint);
+            profiles.set(userId, { name: p.name, avatarPath: p.avatarUrl || undefined, color: tint });
+          } else {
+            needFallback.push(p);
+          }
+        }
+        needFallback.sort((a, b) => a.userId.localeCompare(b.userId));
+        for (const p of needFallback) {
+          const color = userAccentColor(p.userId, usedColors);
+          usedColors.add(color);
+          profiles.set(p.userId, { name: p.name, avatarPath: p.avatarUrl || undefined, color });
         }
       } catch (e) {
         log.warn(`メンバーの取得に失敗: ${safeErrorSummary(e)}`);
